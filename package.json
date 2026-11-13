@@ -1,0 +1,74 @@
+{
+  "name": "figma-make-app",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "NODE_OPTIONS=--no-deprecation next dev --port ${PORT:-3000} --hostname 0.0.0.0",
+    "build": "NODE_OPTIONS=--no-deprecation next build --webpack",
+    "start": "NODE_OPTIONS=--no-deprecation next start --port ${PORT:-3000} --hostname 0.0.0.0",
+    "format": "oxfmt",
+    "generate:importmap": "NODE_OPTIONS=--no-deprecation payload generate:importmap",
+    "generate:types": "NODE_OPTIONS=--no-deprecation payload generate:types",
+    "payload": "NODE_OPTIONS=--no-deprecation payload",
+    "typecheck": "next typegen && tsc --noEmit",
+    "db:migrate": "node --conditions=react-server --import tsx scripts/migrate.ts",
+    "db:setup": "node --conditions=react-server --import tsx scripts/setup.ts",
+    "db:superadmin": "node --conditions=react-server --import tsx scripts/create-superadmin.ts",
+    "test:mysql": "node --conditions=react-server --import tsx --test tests/mysql.test.ts",
+    "db:seed": "node --conditions=react-server --import tsx scripts/seed.ts",
+    "test:providers": "node --conditions=react-server --import tsx --test tests/providers.test.ts",
+    "test:provider-ui": "node --import tsx --test tests/provider-ui.test.tsx",
+    "test:integrations": "node --conditions=react-server --import tsx --test tests/integrations.test.ts",
+    "test:shop-ui": "node --import tsx --test tests/shop-ui.test.tsx"
+  },
+  "dependencies": {
+    "@payloadcms/figma": "1.0.0-beta.1",
+    "@payloadcms/next": "4.0.0-beta.7",
+    "@payloadcms/plugin-cloud-storage": "4.0.0-beta.7",
+    "@payloadcms/plugin-mcp": "4.0.0-beta.7",
+    "@payloadcms/richtext-lexical": "4.0.0-beta.7",
+    "@payloadcms/translations": "4.0.0-beta.7",
+    "@payloadcms/ui": "4.0.0-beta.7",
+    "@pdf-lib/fontkit": "^1.1.1",
+    "better-auth": "^1.7.23",
+    "dotenv": "^18.0.10",
+    "firebase": "^13.3.0",
+    "firebase-admin": "^14.5.1",
+    "graphql": "^16.8.1",
+    "html-react-parser": "^5.2.10",
+    "monaco-editor": "0.55.1",
+    "mysql2": "^3.24.6",
+    "next": "16.4.2",
+    "payload": "4.0.0-beta.7",
+    "pdf-lib": "^1.17.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "regenerator-runtime": "^0.14.1",
+    "server-only": "^0.0.1",
+    "sharp": "^0.35.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.0.0",
+    "@types/node": "24.12.3",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "oxfmt": "^0.73.0",
+    "postcss": "^8.5.0",
+    "tailwindcss": "^4.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=24.22.1",
+    "pnpm": "^9 || ^10 || ^11"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "sharp",
+      "esbuild",
+      "unrs-resolver"
+    ]
+  }
+}

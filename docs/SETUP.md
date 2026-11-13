@@ -1,0 +1,170 @@
+# Dukaan AI standalone MySQL setup
+
+The application now uses MySQL/MariaDB for accounts, sessions and business data.
+It does not require a Figma backend environment ID. The original Payload CMS
+routes are preserved under `legacy/payload-app` and are outside the active Next
+route tree. The application administrator portal is `/superadmin`; `/admin` is
+not a standalone CMS portal.
+
+## Local configuration
+
+Use the toolchain versions in `.mise.toml` when available. Current local checks
+ran on Node 24.15.0 and pnpm 9.15.0, which produce an engine warning compared with
+requested Node 24.22.1 and pnpm 10.34.3.
+
+The ignored `.env.local` contains the supplied XAMPP connection settings:
+
+```dotenv
+PORT=3000
+NEXT_PUBLIC_SITE_URL=http://localhost:3000
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3307
+MYSQL_DATABASE=dukaan_voice_ai_db
+MYSQL_USER=root
+MYSQL_PASSWORD=
+```
+
+TCP connectivity was verified on port 3307. The optional `MYSQL_SOCKET` is used
+only if `MYSQL_USE_SOCKET=true`. Existing root credentials are for this local
+XAMPP setup. Configure an application-specific database user for another host.
+
+For a fresh checkout, copy `.env.example` to `.env.local`, install dependencies,
+then run:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm db:setup
+pnpm db:seed
+pnpm build
+pnpm start
+```
+
+`db:setup` generates a private application-owned `BETTER_AUTH_SECRET` if missing
+and applies additive migrations. Keep this value stable across restarts. The
+migration runner checks the checksum of the versioned domain migration and
+refuses changes to an already applied migration. Better Auth owns its canonical
+auth tables and migrations. Existing tables are not dropped or reset.
+
+`db:seed` adds the 14-day free-trial plan and initial platform settings if absent.
+It does not create sample shops, products, bills or customers. Shops created
+through public registration receive that trial automatically.
+
+`pnpm dev` starts the development server when production is not already running.
+The production build uses webpack because Turbopack's CSS worker failed to bind
+an internal port in this execution environment. Builds enforce TypeScript checks.
+
+## Superadmin
+
+The requested `superadmin@dukaan-app.ai` account was created using the supplied
+password through Better Auth. Log in at `http://localhost:3000/superadmin`.
+The password is hashed in the framework account table; it is not stored in source,
+documentation or environment files. Shop accounts and platform accounts have
+separate authentication tables and signed cookies. Public registration creates
+shop accounts only. The account does not grant access to private shop records
+unless the explicit business-read grant is provisioned through a trusted process.
+
+The reusable bootstrap command is `pnpm db:superadmin`. It reads a JSON object
+with `email`, `password`, and optional `name` from standard input. Supply the
+password privately; do not put it in shell history or commit it. The command
+refuses to overwrite an existing administrator. No public bootstrap endpoint is
+exposed.
+
+## Data and integrations
+
+The target database was empty before migration. No remote Figma documents were
+accessible and no remote records are claimed to have been transferred. Original
+collection definitions and generated TypeScript contracts are retained as
+migration references. The new runtime has its own validated repositories under
+`src/lib/mysql` and schema under `migrations`.
+
+AI, Firebase phone sign-in, WhatsApp and email require their existing optional
+server environment variables from `.env.example`, plus integration enablement
+in the platform console. No provider credentials were fabricated and no real
+provider delivery is claimed. Password recovery returns a configuration error
+until transactional email is enabled.
+
+## Checks
+
+```sh
+pnpm typecheck
+pnpm test:mysql
+pnpm build
+```
+
+MySQL regression fixtures run in a transaction that is rolled back. The optional
+`scripts/verify-http.ts` reads administrator credentials from standard input and
+checks actual HTTP login, session isolation, APIs and logout. It removes only its
+temporary shop account. See `docs/MYSQL_MIGRATION_PLAN.md` for verified results
+and remaining limits. Figma's `verify-deploy` CLI is unavailable here; local
+production checks do not constitute a Figma Publish or a public deployment.
+
+## AI provider credentials
+
+In `/superadmin`, open **AI providers → Configure**. Select the provider and
+service, review its model, then enter the API key and choose **Save provider**.
+Blank credential fields preserve existing keys. A configured environment key
+remains a fallback until a replacement is saved through the portal.
+
+Portal-saved AI credentials are encrypted in the separate
+`dukaan_provider_secrets` table with AES-256-GCM. They are never returned to
+browsers, business records or audit metadata. The private
+`PROVIDER_CREDENTIALS_ENCRYPTION_KEY` is generated by `pnpm db:setup` and kept
+in `.env.local`. Back it up securely and keep it stable; changing it without
+reencrypting saved credentials prevents those credentials from being opened.
+
+Credentials are shared across the same provider's services. Saving a new key
+clears previous test results. **Key verified** means the provider accepted a
+credential check; **Verified** means an actual service test succeeded. Deepgram
+can check its API key without audio; an optional audio sample tests recognition.
+Other speech providers require a short sample. Audio is sent to the selected
+provider for the test and is not saved locally. No real provider connection is
+claimed until a valid key and successful test are supplied.
+
+The model shown in the reported Deepgram screenshot (`gpt-4o-mini`) belongs to a
+different provider. The form suggests `nova-3` and asks for review; existing
+records are not silently rewritten. Save the reviewed configuration to apply it.
+
+Focused checks: `pnpm test:providers` and `pnpm test:provider-ui`. Security tests
+use synthetic keys in a rolled-back transaction and mocked upstream responses.
+
+Provider setup verification: production build and TypeScript checks passed; eight
+credential/backend checks, one form-rendering check, and eight local production
+HTTP checks passed. Synthetic credential fixtures were rolled back. Browser
+visual verification and Figma verify-deploy remain unavailable in this session.
+
+## Shopkeeper modules and voice
+
+The shop app now provides product/stock forms, customer ledgers and payment
+entry, expense forms, period reports/CSV, selected invoices and functional
+settings panels. Invoice PDFs include the saved shop details and use a bundled
+OFL-licensed Noto font for Hindi/English rendering.
+
+The current platform has only Deepgram speech recognition enabled. Basic mode
+supports “Aaj ki bikri kitni hui?”, “chini ka stock kitna hai” and “naya bill
+banao”. It is explicitly labelled and uses real records; unknown or free-form
+commands require an LLM configured in Superadmin. No provider credentials are
+fabricated and no mutation draft saves without confirmation.
+
+For the full voice pipeline, configure default STT and LLM services; TTS is
+optional because browser speech playback is available. Voice recording stops
+on a speech pause or timeout. Typed commands and manual bill entry remain
+available when microphone/provider setup is incomplete.
+
+WhatsApp and Firebase now have dedicated encrypted setup forms in Superadmin.
+Firebase service-account and web-app JSON must describe the same project. Real
+SMS needs an authorized hosted domain and provider-side Phone/SMS configuration;
+localhost is not a hosted phone-auth domain. WhatsApp callbacks need public
+HTTPS and both webhook secrets. `WHATSAPP_GRAPH_API_VERSION` can pin a supported
+Meta Graph API version; the default follows the currently implemented API.
+
+Backups use format version 2, including the financial fields needed for exact
+restore. Restore is previewed, owner-only, limited by the active plan and only
+accepted for the same shop when business tables are empty. The feature never
+overwrites current data. Retain the backup file if a restore is rejected.
+
+See `SHOP_MODULE_REPAIR.md` for verification and remaining external limits.
+
+The later Home/Voice and shopkeeper design repair is documented in
+`VOICE_UI_REPAIR.md`. It includes expanded reviewed shop commands and an
+approved live Deepgram synthetic-transcription check. Refresh the browser after
+loading a new local production build to receive the updated interface.

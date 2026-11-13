@@ -1,0 +1,56 @@
+node_modules/
+.next/
+out/
+dist/
+build/
+.cache/
+.env*
+!.env.example
+next-env.d.ts
+*.tsbuildinfo
+*-debug.log*
+logs/
+*.log
+.claude-replay.*
+.figma/runtime/
+.tmp-*
+/.figma/design-context/
+
+# Platform-managed agentplat state, not project source. In the
+# client-initiated single-repo workspace layout (make's `Path: "."` spec) the
+# repo root IS the workspace root, so these land inside this repo rather than
+# beside it.
+/.plugins/
+/.opencode-skills/
+
+# Local package caches, tooling state and temporary files.
+.pnpm-store/
+.tmp/
+.DS_Store
+.agents/
+.codex/
+.aws/
+
+# Private credentials and local data must never be published.
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*service-account*.json
+*service_account*.json
+*firebase-adminsdk*.json
+credentials.json
+credentials.*.json
+secrets.json
+secrets.*.json
+.npmrc
+.netrc
+*.db
+*.sqlite
+*.sqlite3
+*.sql.gz
+*.dump
+backups/
+uploads/
+coverage/

@@ -1,0 +1,17 @@
+{
+  "name": "Dukaan AI",
+  "short_name": "Dukaan AI",
+  "description": "Voice-first business assistant for Indian retailers",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FBFCFB",
+  "theme_color": "#16A34A",
+  "icons": [
+    {
+      "src": "/dukaan-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
