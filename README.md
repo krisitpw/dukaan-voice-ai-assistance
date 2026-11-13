@@ -1,0 +1,448 @@
+<div align="center">
+
+<img src="public/dukaan-icon.svg" width="76" height="76" alt="Dukaan AI logo" />
+
+# Dukaan AI
+
+### Your shop. Your language. One assistant.
+
+A voice-enabled shop management app for Indian retailers, with billing, inventory, customer accounts, expenses and reports in one workspace.
+
+**Hindi · Hinglish · English**
+
+![Next.js](https://img.shields.io/badge/Next.js-16.4-111827?style=flat-square&logo=nextdotjs)
+![React](https://img.shields.io/badge/React-19-149ECA?style=flat-square&logo=react)
+![TypeScript](https://img.shields.io/badge/TypeScript-typed-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
+![MySQL](https://img.shields.io/badge/MySQL_%2F_MariaDB-local_backend-4479A1?style=flat-square&logo=mysql&logoColor=white)
+
+[Features](#features) · [Dialog guide](#dialog-guide) · [Quick start](#quick-start) · [Voice commands](#voice-commands) · [Integrations](#integrations) · [Verification](#verification)
+
+</div>
+
+---
+
+> **Current runtime:** a standalone Next.js application with a MySQL/MariaDB backend and Better Auth. The original Figma/Payload definitions are retained as references; archived Payload routes under `legacy/` are outside the active app. The application administration portal is **`/superadmin`**.
+
+## Features
+
+### Shopkeeper workspace
+
+| Module | What you can do |
+| --- | --- |
+| 🏠 **Home** | See today's actual sales and expenses, open recent bills, use the voice assistant and launch quick actions. |
+| 🎙️ **Voice assistant** | Record or type Hindi, Hinglish or English commands; read and replay responses; review bill, expense, payment and stock drafts before saving. |
+| 🧾 **Bills & invoices** | Create catalog or custom-item bills, apply a discount, mark payment due or paid, open the selected invoice, download a Hindi/English PDF and use native file sharing where supported. |
+| 📦 **Stock** | Add/edit products, search by name/SKU/barcode, filter low or empty stock, and record stock additions or adjustments. Referenced sale history prevents unsafe deletion. |
+| 👥 **Customers** | Add/edit customer details, manage WhatsApp consent, view bills and account balances, and record payments or refunds. |
+| 💸 **Expenses** | Add/edit/delete expenses with categories, dates and payment methods; filter the current day, last seven days or last thirty days. |
+| 📊 **Reports** | View sales, expenses, dues, bill counts, average bill, a daily sales chart and CSV export using Indian Standard Time. |
+| ⚙️ **Settings** | Update profile/language, link a verified phone, edit invoice details, control read-only offline caching and spoken replies, manage backups and check microphone permission. |
+
+**Financial behaviour:** bill totals and numbering are calculated on the server. Catalog sales reduce stock transactionally. Insufficient stock rolls back the bill. Payments/refunds reconcile balances; cancelling a bill returns linked stock once. Net after expenses means sales minus recorded expenses, rather than a cost-of-goods profit calculation.
+
+### Platform administration
+
+The separate **Superadmin** workspace provides:
+
+- **Overview & shopkeepers:** platform summaries, shop search/details and account status controls.
+- **Plans & subscriptions:** plan pricing, durations, limits, feature access and subscription assignments.
+- **AI providers:** provider-specific credential forms, service/model selection, default selection and connection testing.
+- **WhatsApp & Firebase:** dedicated integration forms with the relevant fields instead of an AI model selector.
+- **Usage & audit:** service usage records, connection results and platform change history.
+- **System settings:** registration and platform settings.
+
+Shop and platform accounts use separate authentication tables and cookies. Public registration creates shop accounts only. Superadmin accounts do not automatically receive access to private shop business records.
+
+## Dialog guide
+
+The shop dialogs share rounded surfaces, green accents and consistent fields. They appear as a **bottom sheet on mobile** and a **centered dialog on desktop**, with scrolling, labelled headings, Escape dismissal, keyboard focus containment and focus restoration.
+
+| Dialog / panel | Open it from | Working actions and behaviour |
+| --- | --- | --- |
+| **Create bill** | Home → New bill; Bills → New bill | Choose customer, catalog/custom items, quantities, prices, discount and payment status. Confirm to create the invoice. |
+| **Add / edit product** | Home → Add stock; Stock → Add product / Edit | Save product identity, unit, prices, stock, low-stock threshold and active status. |
+| **Adjust stock** | Stock → Add / adjust stock | Choose add/remove, enter quantity and reason, then confirm a recorded stock movement. |
+| **Add / edit customer** | Customers → Add customer / Edit customer | Save contact details, opening balance, notes and WhatsApp consent. |
+| **Customer ledger** | Customers → select a customer | View balance, bills and payments; open the payment/refund form or a bill. |
+| **Payment / refund form** | Customer ledger → Record payment / refund | Select a bill or account balance, amount, direction, method and optional reference. Confirm a ledger record. |
+| **Add / edit expense** | Home → Record expense; Expenses → Add expense / Edit | Review description, amount, category, date and payment method before saving. |
+| **Voice review dialogs** | Voice → a supported bill, stock, expense or payment command | Inspect/edit the draft. Closing the dialog does not save it; **Review draft** reopens it. |
+| **Language & account** | Settings → Language & account | Edit name/language, inspect subscription details and link a verified phone when Firebase is configured. |
+| **Invoice settings** | Settings → Invoice settings | Save shop name, phone, address, GSTIN and numbering prefix. GSTIN is displayed; tax is not added automatically. |
+| **WhatsApp** | Settings → WhatsApp | Inspect readiness, choose an opted-in customer, review a text message and inspect delivery status. Requires configuration and plan access. |
+| **Local storage & voice** | Settings → Local storage & voice | Toggle this device's read-only cache or spoken responses; clear the current account's cached records. |
+| **Backup & restore** | Settings → Backup & restore | Export a private snapshot, preview a restore and restore only into the same empty shop as its owner. Existing records are not overwritten. |
+| **Privacy & security** | Settings → Privacy & security | Check microphone access or lock the app by signing out. |
+| **Provider configuration / test** | Superadmin → AI providers → Configure / Test connection | Save write-only credentials, check the service/model pairing and test the configured provider. |
+| **WhatsApp / Firebase configuration** | Superadmin → WhatsApp / Authentication → Configure | Save the service-specific configuration and run an account-access check. Access checks alone do not prove message or SMS delivery. |
+
+**Code pointers:** [Home & bills](src/components/shop/DashboardModules.tsx) · [Voice](src/components/shop/VoiceModule.tsx) · [Stock, customers & expenses](src/components/shop/BusinessModules.tsx) · [Reports](src/components/shop/ReportsModule.tsx) · [Invoices](src/components/shop/InvoiceModules.tsx) · [Settings](src/components/shop/SettingsModule.tsx) · [Shared dialogs & fields](src/components/shop/client.tsx)
+
+## Quick start
+
+### 1. Prerequisites
+
+| Requirement | Project configuration |
+| --- | --- |
+| Node.js | `24.22.1` in `.mise.toml`; package engine requires `>=24.22.1` |
+| pnpm | `10.34.3` in `.mise.toml`; use the committed lockfile |
+| Database | MySQL or MariaDB, such as local XAMPP |
+| Local database port | `3307` |
+| Local database name | `dukaan_voice_ai_db` |
+| Browser | A current browser; microphone access requires HTTPS or localhost |
+
+Use `mise install` if you already manage tools with mise, or provide the matching Node.js and pnpm versions through your existing tool manager.
+
+### 2. Clone and install
+
+```sh
+git clone https://github.com/krisitpw/dukaan-voice-ai-assistance.git
+cd dukaan-voice-ai-assistance
+pnpm install --frozen-lockfile
+cp .env.example .env.local
+```
+
+### 3. Prepare XAMPP and MySQL
+
+1. Start **MySQL** in XAMPP and confirm it listens on **3307**.
+2. Open your local **phpMyAdmin** instance.
+3. Create an empty database named **`dukaan_voice_ai_db`**, using `utf8mb4`.
+4. Set the following values in the ignored `.env.local` file:
+
+```dotenv
+PORT=3000
+NEXT_PUBLIC_SITE_URL=http://localhost:3000
+
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3307
+MYSQL_DATABASE=dukaan_voice_ai_db
+MYSQL_USER=root
+MYSQL_PASSWORD=
+MYSQL_USE_SOCKET=false
+```
+
+This root account with a blank password is the intended **local XAMPP configuration**. Use a dedicated database account and a private password on another host. The database port is separate from the Apache/phpMyAdmin HTTP port.
+
+TCP is the default. For an intentional socket connection, set `MYSQL_USE_SOCKET=true` and provide the matching `MYSQL_SOCKET` path from your installation.
+
+### 4. Initialize the app
+
+```sh
+pnpm db:setup
+pnpm db:seed
+```
+
+- `db:setup` generates private `BETTER_AUTH_SECRET` and `PROVIDER_CREDENTIALS_ENCRYPTION_KEY` values when missing, checks Better Auth schemas and applies versioned domain migrations.
+- Keep both generated secrets stable. Retain the credential-encryption key securely so saved provider credentials remain readable after moving or restoring the database.
+- `db:seed` adds initial platform settings and a **14-day trial plan**, if absent. It does not create demo shopkeepers, products, customers or bills.
+- New shop registrations receive the trial: 30 voice minutes, 100 AI requests, 100 products, 100 bills and reports enabled. WhatsApp is disabled on that seeded plan.
+- Applied migration checksums are verified. Add a new migration rather than modifying one that has already run.
+
+### 5. Run locally
+
+**Development**
+
+```sh
+pnpm dev
+```
+
+**Production build**
+
+```sh
+pnpm build
+pnpm start
+```
+
+| Entry point | URL |
+| --- | --- |
+| Shopkeeper app and registration | [http://localhost:3000](http://localhost:3000) |
+| Superadmin login | [http://localhost:3000/superadmin](http://localhost:3000/superadmin) |
+
+Use one app server per port. To change the listening port, run, for example, `PORT=3001 pnpm dev` and update `NEXT_PUBLIC_SITE_URL` to the same origin. The shell scripts read `PORT` from their environment and default to `3000`.
+
+### 6. Create a superadmin privately
+
+A fresh clone contains **no default administrator password or account data**. The database bootstrap is separate from public shop signup.
+
+`pnpm db:superadmin` reads a JSON object containing `email`, `password` and optional `name` from standard input. One way to supply it without putting a password in shell history is this optional **Python 3** helper, run from an interactive terminal:
+
+```sh
+python3 -c 'import getpass, json; print(json.dumps({
+    "email": getpass.getpass("Superadmin email (hidden input): "),
+    "password": getpass.getpass("Choose a private superadmin password: "),
+    "name": "Platform Administrator"
+}))' | pnpm --silent db:superadmin
+```
+
+The command uses Better Auth password hashing and refuses to overwrite an existing administrator. If your database already has the administrator account, sign in with its existing credentials instead.
+
+## Voice commands
+
+```mermaid
+flowchart LR
+    A[Microphone recording] --> B[Configured speech provider]
+    B --> C[Transcript]
+    T[Typed command] --> C
+    C --> D{Interpretation}
+    D --> E[Configured LLM]
+    D --> F[Built-in shop commands when no LLM is enabled]
+    E --> G{Read or change?}
+    F --> G
+    G -->|Read| H[Shop report or stock response]
+    G -->|Change| I[Editable review dialog]
+    I -->|User confirms| J[Validated shop API]
+    J --> K[(MySQL)]
+    H --> L[Text and optional speech playback]
+```
+
+### Try these phrases
+
+| Say or type | Result |
+| --- | --- |
+| `Namaste` / `नमस्ते` | A greeting and an explanation of supported shop actions |
+| `Aaj ki bikri kitni hai?` | Today's recorded sales and expenses |
+| `This week sales` | A summary for the last seven days |
+| `Yesterday sales` | The previous day's summary |
+| `Chini ka stock kitna hai?` | Matching product stock; common Hindi grocery aliases can match an English catalog |
+| `Naya bill banao` | A blank bill draft for review |
+| `Ram ka bill banao 2 kg chawal aur 1 kg chini` | A bill draft with explicit items/quantities; matching catalog prices or manual review supply prices |
+| `200 rupees delivery ka kharcha` | An expense draft for ₹200 |
+| `Ram ne 500 rupees diye` | A received-payment draft; verify the customer and bill/account allocation |
+| `500 ग्राम चीनी स्टॉक में जोड़ो` | A stock-change draft, with unit conversion when compatible with the selected catalog product |
+
+**Two interpretation modes**
+
+- **Configured LLM:** uses your enabled default AI-understanding provider for supported retail intents.
+- **Built-in shop commands:** a limited, deterministic interpreter used when no default LLM is enabled. It supports the phrases above and related patterns, returns helpful guidance for unsupported requests and does not provide open-ended conversation.
+
+Microphone input still needs a speech-recognition provider. A speech-recognition key alone does not configure an LLM. Provider-backed TTS is optional; the app can use browser speech synthesis when no TTS service is configured. Playback also depends on browser permissions, installed voices and the device preference.
+
+Recording stops after a speech pause, a no-speech timeout or the 45-second maximum, and can also be stopped manually. Hindi uses Deepgram `hi`, Hinglish uses `multi`, and English retains `en-IN`. Missing or ambiguous financial values stay open for review. Intent interpretation does not save business records.
+
+## Integrations
+
+### AI providers
+
+Open **Superadmin → AI providers → Configure**, choose a supported service, review the model, enter credentials and save. Enable the integration and select a default for each required capability, then test it.
+
+The names below are the **model defaults implemented in this repository**, not a claim that every provider/model has been tested or remains available for every account.
+
+| Provider | Implemented services | Server environment variable | Repository model defaults |
+| --- | --- | --- | --- |
+| Deepgram | Speech to text | `DEEPGRAM_API_KEY` | `nova-3` |
+| OpenAI | Speech to text, understanding, text to speech | `APP_OPENAI_API_KEY` | `whisper-1`, `gpt-4o-mini`, `gpt-4o-mini-tts` |
+| Sarvam AI | Speech to text, understanding, text to speech | `SARVAM_API_KEY` | `saarika:v2.5`, `sarvam-m`, `bulbul:v2` |
+| Google Gemini | Understanding | `APP_GEMINI_API_KEY` | `gemini-2.0-flash` |
+| Anthropic | Understanding | `APP_ANTHROPIC_API_KEY` | `claude-3-5-haiku-latest` |
+| Google Text-to-Speech | Text to speech | `GOOGLE_TTS_API_KEY` | Provider voice configuration |
+
+Agora credential configuration is present (`AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`); the shop's current recording flow uses browser audio recording and HTTP transcription, rather than an Agora real-time call session.
+
+Saved provider credentials are **write-only** and encrypted with **AES-256-GCM**. Blank fields preserve existing credentials; server environment values are a fallback. Rotating a key clears earlier test results. Credential verification proves account/key access; a successful service test is a separate result.
+
+### Firebase phone OTP
+
+1. Create/configure a Firebase project and web app.
+2. In Firebase Authentication, enable **Phone** sign-in, configure SMS policies/billing as required and authorize the hosted app domain.
+3. In **Superadmin → Authentication**, save `FIREBASE_SERVICE_ACCOUNT_JSON` and `FIREBASE_WEB_CONFIG_JSON` for the same project, enable the integration and select it as default.
+4. Run the Admin-access test, then test the actual reCAPTCHA/SMS flow on an authorized hosted domain.
+
+Only allowlisted public Firebase web configuration reaches the browser. The service-account key stays on the server. The app validates recent verified phone tokens, supports verified-phone linking and handles resend cooldowns. Firebase's Admin-access test does not prove SMS delivery. The hosted phone-auth flow requires a supported domain; localhost is not supported as a hosted phone-auth domain for this setup.
+
+### WhatsApp Business
+
+Use **Superadmin → WhatsApp → Configure**:
+
+| Field | Purpose |
+| --- | --- |
+| `WHATSAPP_ACCESS_TOKEN` | Meta token with the required WhatsApp permissions |
+| `WHATSAPP_PHONE_NUMBER_ID` | Meta phone-number ID, not the display phone number |
+| `WHATSAPP_BUSINESS_ACCOUNT_ID` | Optional business account identifier |
+| `WHATSAPP_WEBHOOK_VERIFY_TOKEN` | Token shared with Meta during callback verification |
+| `WHATSAPP_APP_SECRET` | Verifies incoming webhook signatures |
+| `WHATSAPP_GRAPH_API_VERSION` | Optional server-side Graph API version override |
+
+Enable/default the integration, grant WhatsApp through the shop's plan and configure the publicly reachable HTTPS callback:
+
+```text
+https://YOUR_APP_DOMAIN/app-api/whatsapp/webhook
+```
+
+The shop panel sends reviewed text only to opted-in customers. Meta messaging permissions and the customer-service window still apply. Account access, Meta acceptance and final delivery are different states. Incoming delivery events require valid signatures and matching phone/message identifiers. No automated template-campaign feature is claimed.
+
+### Password recovery email
+
+Set private `RESEND_API_KEY` and `AUTH_EMAIL_FROM` server values, configure an appropriate sender with Resend and test delivery. Without this configuration, password recovery returns an explicit setup error.
+
+## Security and data boundaries
+
+- `.env.local`, private keys, credentials files, dependencies, local caches and database backups are excluded from Git. `.env.example` contains configuration names and blank secret fields only.
+- Keep secrets out of source, screenshots, issues and public client environment variables. Set private values through the integration form or the server environment.
+- Tenant ownership is derived from the authenticated shop account; clients cannot assign an arbitrary shop ID.
+- Business endpoints validate submitted fields. Financial totals, payment balances and stock movements are enforced on the server.
+- Better Auth manages email/password credentials and signed sessions. Firebase handles verified phone authentication when configured.
+- Offline storage is an account/shop-scoped **read-only cache**. It does not queue offline financial writes.
+- Backup format v2 preserves financial fields and timestamps. Restore is owner-only, validated, transactional, plan-limited and restricted to the same empty shop.
+- Migration SQL in `migrations/` is application schema, not a database export. Provider secrets and local account data are not part of this repository.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    S[Shopkeeper app /] --> API[Protected app-api routes]
+    P[Superadmin /superadmin] --> PA[Protected platform routes]
+    API --> AUTH[Shop authentication / verified phone]
+    PA --> ADMIN[Separate platform authentication]
+    API --> STORE[Validated MySQL store]
+    PA --> STORE
+    STORE --> DB[(MySQL / MariaDB)]
+    API --> SERVICES[Server-only AI, Firebase, WhatsApp and email integrations]
+    PA --> SECRETS[Encrypted provider configuration]
+    SECRETS --> DB
+```
+
+| Layer | Implementation |
+| --- | --- |
+| App framework | Next.js App Router, React 19, TypeScript |
+| Interface | Tailwind CSS v4, shared shop components, original green/neutral design tokens |
+| Persistence | `mysql2`, validated repositories, versioned SQL migrations |
+| Authentication | Better Auth with separate shop/platform realms; optional Firebase phone auth |
+| Validation | Zod and server-side domain checks |
+| PDF invoices | `pdf-lib`, fontkit and a bundled OFL-licensed Noto Devanagari font |
+| Offline shell | Web manifest, service worker and scoped IndexedDB cache |
+
+<details>
+<summary><strong>Project structure</strong></summary>
+
+```text
+src/
+├── app/(frontend)/
+│   ├── page.tsx                 # Shopkeeper entry
+│   ├── superadmin/page.tsx      # Platform administrator entry
+│   └── app-api/                 # Auth, data, voice, reports and integrations
+├── components/
+│   ├── shop/                    # Home, Voice, stock, customers, reports, dialogs
+│   ├── SuperadminApp.tsx        # Platform administration
+│   └── ServiceIntegrationEditor.tsx
+├── lib/
+│   ├── mysql/                  # Database, auth and validated store
+│   ├── basic-commands.ts        # Deterministic shop command parser
+│   ├── provider-manager.ts      # Server-side AI requests
+│   └── provider-credentials.ts  # Encrypted credential storage
+├── collections/                # Retained original domain definitions
+└── payload-types.ts            # Retained shared TypeScript contracts
+migrations/                     # Versioned application schema
+scripts/                        # Setup, seeding and verification
+public/                         # Icons, fonts, manifest and service worker
+tests/                          # Focused regression coverage
+docs/                           # Setup, migration and repair evidence
+legacy/                         # Archived Payload routes and references
+```
+
+</details>
+
+### Main API groups
+
+| Route group | Responsibility |
+| --- | --- |
+| `/app-api/auth/*` | Shop registration, login, logout, identity, phone and password recovery |
+| `/app-api/account` · `/app-api/shop-settings` | Profile/language and shop/invoice settings |
+| `/app-api/data/:resource` | Scoped products, customers, bills, expenses, payments and inventory movements |
+| `/app-api/customers/:id/ledger` | Customer balances, bills and payments |
+| `/app-api/ai/*` | Service status, transcription, intent extraction and speech playback |
+| `/app-api/reports/summary` | Date-filtered summary and `format=csv` export |
+| `/app-api/invoices/:id/pdf` | Authenticated PDF generation |
+| `/app-api/backup` | Private export and preview/restore |
+| `/app-api/whatsapp/*` | Messaging readiness, reviewed sending and signed callbacks |
+| `/app-api/platform/*` | Separately authenticated administration and provider configuration |
+
+Errors use a structured `{ ok: false, error: { code, message } }` response. Active providers/models are selected from the platform configuration; shop requests do not choose arbitrary provider credentials.
+
+## Verification
+
+**Recorded local results — 14 November 2026**
+
+| Check | Recorded result |
+| --- | --- |
+| TypeScript | Passed |
+| Optimized production build | Passed; `/` and `/superadmin` static, authenticated APIs dynamic |
+| Focused regression checks | **38 passed**: 12 shop/voice, 9 MySQL, 8 provider, 6 integration, 1 provider form, 2 auth-request |
+| Running application HTTP checks | **35 passed**, including the explicitly approved live synthetic-transcription check |
+| Deepgram service check | Approved 2.3-second synthetic phrase transcribed through the app and became a safe sales-report command |
+| Public app entry points | `/`, `/superadmin` and `/manifest.webmanifest` returned HTTP 200 |
+| Hindi/English invoice | A 70-item invoice generated a valid four-page PDF |
+
+These are recorded local results, not CI badges or a public-deployment guarantee. Test accounts/records were temporary, and provider fixtures used synthetic values with rollback or mocked responses.
+
+### Run the checks
+
+A configured local test database is required for database-backed suites. Prefer a separate local test database when reproducing verification.
+
+```sh
+pnpm typecheck
+pnpm test:shop-ui
+pnpm test:mysql
+pnpm test:providers
+pnpm test:integrations
+pnpm test:provider-ui
+node --import tsx --test tests/auth-request.test.ts
+pnpm build
+```
+
+With the app running, check the HTTP workflows:
+
+```sh
+node --conditions=react-server --import tsx scripts/verify-shop-modules.ts
+```
+
+The default HTTP check uses a temporary shop and cleans up its records. It does not send live AI, SMS or WhatsApp requests. The recorded 35-check run included an optional, separately approved synthetic speech sample; the default run has 33 checks. Real provider requests can incur charges.
+
+### Verification limits
+
+- Visual/mobile/focus interaction and a real browser microphone flow remain unverified because the browser automation host was unavailable.
+- Live Firebase SMS and WhatsApp message delivery were not tested.
+- Open-ended AI requires a configured LLM; a fresh clone does not include provider accounts or secrets.
+- Figma `verify-deploy` could not run because that CLI was unavailable. No Figma Publish or hosted deployment is claimed.
+- Earlier local checks used Node `24.15.0` and pnpm `9.15.0`, producing engine warnings. Use the pinned toolchain for a fresh setup.
+
+## Troubleshooting
+
+| Symptom | Check / action |
+| --- | --- |
+| Database connection refused | Start XAMPP MySQL, confirm TCP port `3307` and verify `MYSQL_HOST` / `MYSQL_PORT`. |
+| Unknown database | Create `dukaan_voice_ai_db` in phpMyAdmin before running setup. |
+| Missing auth secret | Run `pnpm db:setup` from the project root with the intended `.env.local`. |
+| Applied migration checksum error | Restore the applied migration file and add a new migration for changes. Do not reset the database to bypass the check. |
+| Login fails after changing hosts/ports | Match `NEXT_PUBLIC_SITE_URL` to the actual app origin and sign in again. |
+| Speech works but free-form commands do not | Configure and enable a default **LLM**, in addition to the STT integration. |
+| Microphone cannot start | Allow the site's microphone permission; use HTTPS or localhost; try typed commands to isolate recognition from interpretation. |
+| Text response appears without audio | Check the device's spoken-response preference, browser audio permission and installed voices, or configure TTS. |
+| Provider says configured but fails | Review model/service compatibility, key permissions, account quota and provider-access/service test results. |
+| Firebase OTP is unavailable | Check Phone auth, authorized hosted domain, SMS policy and matching Firebase project configurations. |
+| WhatsApp is blocked | Check plan access, provider enablement, token permissions, opted-in customer and the messaging window. |
+| Password recovery reports setup missing | Configure Resend and a valid sender address. |
+| Restore is refused | Use a valid v2 snapshot for the same empty shop; existing records are preserved. |
+| Interface looks outdated after a build | Refresh the browser to load the current production assets. |
+
+## Documentation
+
+- [Detailed local setup](docs/SETUP.md)
+- [Latest Voice and UI repair evidence](docs/VOICE_UI_REPAIR.md)
+- [Shopkeeper and integration behaviour](docs/SHOP_MODULE_REPAIR.md)
+- [MySQL migration plan and history](docs/MYSQL_MIGRATION_PLAN.md)
+- [API overview](docs/API.md) — earlier overview; use the route implementation for current request contracts.
+- [Original app review](docs/APP_REVIEW.md) — historical findings, superseded by the repair documents above.
+- [Archived Payload runtime](legacy/README.md)
+
+The bundled Noto Devanagari font includes its [SIL Open Font License](public/fonts/OFL-NotoSansDevanagari.txt). No application-wide open-source license has been declared in this repository.
+
+---
+
+<div align="center">
+
+**Dukaan AI · Made for Bharat**
+
+Built around everyday shop workflows, with reviewed changes and real business records.
+
+</div>
