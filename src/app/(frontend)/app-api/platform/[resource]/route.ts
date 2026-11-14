@@ -12,6 +12,7 @@ import {
 } from '@/lib/provider-credentials'
 import { modelIssue } from '@/lib/provider-catalog'
 import { relationId } from '@/lib/tenant-integrity'
+import { deleteIntegration } from '@/lib/delete-integration'
 
 const collections = {
   shops: 'shops',
@@ -24,6 +25,24 @@ const collections = {
   settings: 'platform-settings',
 } as const
 type Context = { params: Promise<{ resource: string }> }
+export async function DELETE(request: Request, context: Context) {
+  try {
+    assertSameOrigin(request)
+    const user = await requireSuperadmin()
+    enforceRateLimit(`platform-delete:${user.id}`, 20)
+    const { resource } = await context.params
+    if (resource !== 'integrations')
+      throw new ApiError(405, 'NOT_ALLOWED', 'Only integration entries can be deleted here.')
+    const { id } = z
+      .object({ id: z.string().min(1).max(100) })
+      .strict()
+      .parse(await readJson(request))
+    await deleteIntegration(await getStore(), user, id)
+    return Response.json({ ok: true }, { headers: { 'Cache-Control': 'no-store' } })
+  } catch (error) {
+    return errorResponse(error)
+  }
+}
 function resolve(resource: string) {
   if (!Object.hasOwn(collections, resource))
     throw new ApiError(404, 'NOT_FOUND', 'Unknown platform resource.')

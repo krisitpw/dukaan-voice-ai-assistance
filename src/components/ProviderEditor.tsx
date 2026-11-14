@@ -14,9 +14,12 @@ import {
 const input =
   'mt-2 w-full rounded-xl border border-zinc-200 bg-white px-3.5 py-3 text-sm font-normal text-zinc-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100'
 type FieldStatus = { name: string; configured: boolean; source: string }
-export function initialProviderSelection(integration?: PlatformIntegration | null) {
+export function initialProviderSelection(
+  integration?: PlatformIntegration | null,
+  defaultProvider: AIProvider = 'deepgram',
+) {
   const provider: AIProvider =
-    integration && isAIProvider(integration.provider) ? integration.provider : 'deepgram'
+    integration && isAIProvider(integration.provider) ? integration.provider : defaultProvider
   const allowed = providerCatalog[provider].capabilities
   const capability = allowed.includes(integration?.capability as Capability)
     ? (integration!.capability as Capability)
@@ -29,12 +32,14 @@ export function initialProviderSelection(integration?: PlatformIntegration | nul
 }
 export default function ProviderEditor({
   integration,
+  defaultProvider,
   onSaved,
 }: {
   integration?: PlatformIntegration | null
+  defaultProvider?: AIProvider
   onSaved: () => Promise<void>
 }) {
-  const initial = initialProviderSelection(integration)
+  const initial = initialProviderSelection(integration, defaultProvider)
   const [provider, setProvider] = useState(initial.provider)
   const [capability, setCapability] = useState(initial.capability)
   const [model, setModel] = useState(initial.model)
@@ -194,6 +199,39 @@ export default function ProviderEditor({
             saving.
           </p>
         )}
+      {provider === 'agora' && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-6 text-amber-900">
+          <b className="block">Repair Agora authentication</b>
+          <ol className="list-decimal space-y-1 pl-4">
+            <li>
+              Open the same project in Agora Console → Project Management. Copy its App ID and
+              active Primary or Secondary App Certificate into the fields below. A temporary RTC
+              token is not an App Certificate.
+            </li>
+            <li>
+              Replace both saved project values when switching projects. Saved values take
+              precedence over server environment values; leaving a field blank keeps its previous
+              value.
+            </li>
+            <li>
+              Alternatively, enter both REST customer fields from Console → RESTful API. These are
+              account credentials, separate from the project App ID and certificate.
+            </li>
+            <li>
+              Save provider, then run Test Agora account. Saving alone does not verify account
+              access or RTC audio.
+            </li>
+          </ol>
+          <a
+            href="https://console.agora.io/"
+            target="_blank"
+            rel="noreferrer"
+            className="mt-2 inline-block font-bold underline"
+          >
+            Open Agora Console
+          </a>
+        </div>
+      )}
       <fieldset
         className="min-w-0 space-y-4 rounded-2xl border border-zinc-200 bg-zinc-50/60 p-4"
         disabled={busy || loading || Boolean(statusError)}

@@ -4,9 +4,11 @@ import type { ProviderIntegration as PlatformIntegration } from '@/lib/provider-
 export default function ProviderTest({
   integration,
   onSuccess,
+  onFailure,
 }: {
   integration: PlatformIntegration
   onSuccess: (message: string) => Promise<void>
+  onFailure?: () => Promise<void>
 }) {
   const [audio, setAudio] = useState<File | null>(null),
     [busy, setBusy] = useState(false),
@@ -28,6 +30,7 @@ export default function ProviderTest({
           if (!response.ok) throw new Error(result.error?.message || 'Provider test failed.')
           await onSuccess(result.message || 'Speech recognition verified with your sample.')
         } catch (error) {
+          await onFailure?.()
           setError(error instanceof Error ? error.message : 'Could not complete the test.')
         } finally {
           setBusy(false)

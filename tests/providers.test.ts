@@ -41,6 +41,28 @@ test('provider credentials and model configuration', async (t) => {
     assert.throws(() => validateCredentialInput('unknown', {}))
     assert.deepEqual(validateCredentialInput('deepgram', { DEEPGRAM_API_KEY: '' }).entries, [])
   })
+  await t.test(
+    'report intents accept no customer while preserving validation and mandatory mutation confirmation',
+    async () => {
+      const { parseVoiceIntent } = await import('../src/lib/voice-contract')
+      assert.deepEqual(parseVoiceIntent({ intent: 'query_report', customer: null }).customer, {
+        name: null,
+      })
+      assert.equal(
+        parseVoiceIntent({ intent: 'unknown', reportPeriod: null, notes: 'Namaste!' }).reportPeriod,
+        'Day',
+      )
+      assert.throws(() => parseVoiceIntent({ intent: 'query_report', reportPeriod: 'Year' }))
+      assert.throws(() => parseVoiceIntent({ intent: 'record_payment', amount: '100' }))
+      assert.throws(() => parseVoiceIntent({ intent: 'add_expense', amount: -100 }))
+      assert.throws(() => parseVoiceIntent({ intent: 'query_report', customer: 'invalid' }))
+      assert.equal(
+        parseVoiceIntent({ intent: 'create_bill', customer: null, requiresConfirmation: false })
+          .requiresConfirmation,
+        true,
+      )
+    },
+  )
   await t.test('incompatible models and capabilities are rejected', () => {
     assert(modelIssue('deepgram', 'stt', 'gpt-4o-mini'))
     assert(modelIssue('deepgram', 'llm', 'nova-3'))
@@ -48,6 +70,100 @@ test('provider credentials and model configuration', async (t) => {
     assert.equal(modelIssue('openai', 'stt', 'whisper-1'), null)
     assert(modelIssue('openai', 'stt', 'gpt-4o-mini'))
   })
+  await t.test(
+    'nullable empty fields and complete JSON fences are accepted without weakening financial validation',
+    async () => {
+      const { parseVoiceIntentResponse } = await import('../src/lib/voice-contract')
+      const parsed = parseVoiceIntentResponse(
+        '  \n```JSON\n' +
+          JSON.stringify({
+            intent: 'query_stock',
+            requiresConfirmation: null,
+            previousDay: null,
+            items: [{ name: 'Rice', quantity: null, unit: null, unitPrice: null }],
+            missingFields: null,
+          }) +
+          '\n```  ',
+      )
+      assert.equal(parsed.previousDay, false)
+      assert.equal(parsed.requiresConfirmation, true)
+      assert.equal(parsed.items[0].unit, 'piece')
+      assert.deepEqual(parsed.missingFields, [])
+      assert.deepEqual(parseVoiceIntentResponse('{"intent":"unknown","items":null}').items, [])
+      for (const content of [
+        'Here is JSON: {"intent":"query_report"}',
+        '{"intent":"record_payment","amount":"500"}',
+        '{"intent":"create_bill","items":[{"name":"Rice","quantity":-2}]}',
+        '{"intent":"delete_everything"}',
+        '{"intent":"query_report","previousDay":"true"}',
+        '{"intent":"query_report"} trailing prose',
+      ])
+        assert.throws(() => parseVoiceIntentResponse(content))
+    },
+  )
+  await t.test(
+    'malformed provider intents get one bounded repair attempt and still fail closed if invalid',
+    async () => {
+      const { extractIntent } = await import('../src/lib/provider-manager')
+      const originalFetch = globalThis.fetch,
+        originalKey = process.env.SARVAM_API_KEY
+      process.env.SARVAM_API_KEY = fake
+      let calls = 0
+      try {
+        globalThis.fetch = async (url, init) => {
+          assert.equal(String(url), 'https://api.sarvam.ai/v1/chat/completions')
+          assert(init?.signal)
+          const body = JSON.parse(String(init?.body))
+          assert.equal(body.messages[1].content, 'Synthetic test command')
+          calls++
+          if (calls === 2) assert.match(body.messages[0].content, /previous attempt failed/)
+          return Response.json({
+            choices: [
+              {
+                message: {
+                  content:
+                    calls === 1
+                      ? 'invalid JSON'
+                      : '{"intent":"create_bill","requiresConfirmation":false}',
+                },
+              },
+            ],
+          })
+        }
+        assert.equal(
+          (await extractIntent('sarvam', 'Synthetic test command')).requiresConfirmation,
+          true,
+        )
+        assert.equal(calls, 2)
+        calls = 0
+        globalThis.fetch = async () => {
+          calls++
+          return Response.json({
+            choices: [{ message: { content: '{"intent":"record_payment","amount":-50}' } }],
+          })
+        }
+        await assert.rejects(
+          extractIntent('sarvam', 'Synthetic test command'),
+          (error: any) => error.code === 'INVALID_AI_RESPONSE',
+        )
+        assert.equal(calls, 2)
+        calls = 0
+        globalThis.fetch = async () => {
+          calls++
+          return Response.json({}, { status: 401 })
+        }
+        await assert.rejects(
+          extractIntent('sarvam', 'Synthetic test command'),
+          (error: any) => error.code === 'PROVIDER_ERROR',
+        )
+        assert.equal(calls, 1)
+      } finally {
+        globalThis.fetch = originalFetch
+        if (originalKey === undefined) delete process.env.SARVAM_API_KEY
+        else process.env.SARVAM_API_KEY = originalKey
+      }
+    },
+  )
   const rollback = new Error('ROLLBACK_CREDENTIAL_TEST')
   try {
     await transaction(async (connection) => {
@@ -77,9 +193,100 @@ test('provider credentials and model configuration', async (t) => {
         assert(!JSON.stringify(status).includes('ciphertext'))
         assert.equal(await resolveCredential('deepgram', 'DEEPGRAM_API_KEY', connection), fake)
       })
+      await t.test(
+        'Agora rejects duplicate project values on a partial update before replacing saved credentials',
+        async () => {
+          const appId = 'a'.repeat(32),
+            certificate = 'b'.repeat(32)
+          await saveProviderCredentials(
+            'agora',
+            { AGORA_APP_ID: appId, AGORA_APP_CERTIFICATE: certificate },
+            actor,
+            connection,
+          )
+          await assert.rejects(
+            saveProviderCredentials('agora', { AGORA_APP_CERTIFICATE: appId }, actor, connection),
+            (error: any) => error.code === 'AGORA_DUPLICATE_CREDENTIALS',
+          )
+          assert.equal(
+            await resolveCredential('agora', 'AGORA_APP_CERTIFICATE', connection),
+            certificate,
+          )
+          await assert.rejects(
+            saveProviderCredentials('agora', { AGORA_APP_ID: certificate }, actor, connection),
+            (error: any) => error.code === 'AGORA_DUPLICATE_CREDENTIALS',
+          )
+          assert.equal(await resolveCredential('agora', 'AGORA_APP_ID', connection), appId)
+        },
+      )
       await t.test('provider field mapping is enforced on reads', async () => {
         await assert.rejects(resolveCredential('deepgram', 'APP_OPENAI_API_KEY', connection))
       })
+      await t.test(
+        'integration deletion is restricted, audited, and preserves sibling entries and shared keys',
+        async () => {
+          const { deleteIntegration } = await import('../src/lib/delete-integration')
+          const admin = { id: actor, collection: 'superadmins', active: true }
+          const data = {
+            provider: 'deepgram',
+            capability: 'stt',
+            model: 'nova-3',
+            enabled: true,
+            isDefault: false,
+          }
+          const keep = await store.create({
+            collection: 'platform-integrations',
+            data,
+            user: admin,
+            overrideAccess: false,
+          })
+          const duplicate = await store.create({
+            collection: 'platform-integrations',
+            data,
+            user: admin,
+            overrideAccess: false,
+          })
+          await assert.rejects(
+            deleteIntegration(
+              store,
+              { id: actor, collection: 'users', active: true },
+              String(duplicate.id),
+            ),
+          )
+          await assert.rejects(
+            deleteIntegration(store, { ...admin, active: false }, String(duplicate.id)),
+          )
+          await deleteIntegration(store, admin, String(duplicate.id))
+          await assert.rejects(
+            store.findByID({
+              collection: 'platform-integrations',
+              id: duplicate.id,
+              user: admin,
+              overrideAccess: false,
+            }),
+          )
+          assert.equal(
+            (
+              await store.findByID({
+                collection: 'platform-integrations',
+                id: keep.id,
+                user: admin,
+                overrideAccess: false,
+              })
+            ).id,
+            keep.id,
+          )
+          assert.equal(await resolveCredential('deepgram', 'DEEPGRAM_API_KEY', connection), fake)
+          const audit = await store.find({
+            collection: 'platform-audit-logs',
+            where: { actor: { equals: actor }, action: { equals: 'integrations.delete' } },
+            user: admin,
+            overrideAccess: false,
+          })
+          assert.equal(audit.totalDocs, 1)
+          assert.equal((audit.docs[0].metadata as any).sharedCredentialsPreserved, true)
+        },
+      )
       throw rollback
     })
   } catch (error) {

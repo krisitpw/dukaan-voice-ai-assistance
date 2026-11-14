@@ -47,6 +47,20 @@ export function parseFirebaseConfiguration(service: string, web: string) {
     )
   }
 }
+export function validateAgoraProjectCredentials(appId: string, certificate: string) {
+  if (!/^[a-f0-9]{32}$/i.test(appId) || !/^[a-f0-9]{32}$/i.test(certificate))
+    throw new ApiError(
+      422,
+      'AGORA_CONFIGURATION',
+      'Agora App ID and App Certificate must each be 32 hexadecimal characters.',
+    )
+  if (appId.toLowerCase() === certificate.toLowerCase())
+    throw new ApiError(
+      422,
+      'AGORA_DUPLICATE_CREDENTIALS',
+      'The saved Agora App ID and App Certificate are identical. Copy the active App Certificate from the same Agora Console project; do not paste the App ID or a temporary RTC token into the certificate field.',
+    )
+}
 export function normalizeIntegrationCredential(name: string, value: string) {
   if (name === 'FIREBASE_SERVICE_ACCOUNT_JSON' || name === 'FIREBASE_WEB_CONFIG_JSON') {
     try {
@@ -63,6 +77,12 @@ export function normalizeIntegrationCredential(name: string, value: string) {
       )
     }
   }
+  if (['AGORA_APP_ID', 'AGORA_APP_CERTIFICATE'].includes(name) && !/^[a-f0-9]{32}$/i.test(value))
+    throw new ApiError(
+      422,
+      'AGORA_CONFIGURATION',
+      'Agora App ID and App Certificate must each be 32 hexadecimal characters.',
+    )
   if (/\r|\n/.test(value) || value.length < (name.endsWith('_ID') ? 1 : 8))
     throw new ApiError(422, 'INVALID_CREDENTIAL', 'Enter a valid credential without line breaks.')
   if (

@@ -17,7 +17,7 @@ export function integrationCredentialFields(
     return providerCatalog[provider].fields.map((field) => ({
       ...field,
       kind: 'secret',
-      required: true,
+      required: !['AGORA_CUSTOMER_ID', 'AGORA_CUSTOMER_SECRET'].includes(field.name),
     }))
   if (provider === 'whatsapp')
     return [

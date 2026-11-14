@@ -1,3 +1,4 @@
+import { verifyAgora } from '@/lib/voice/agora'
 import { getStore } from '@/lib/mysql/store'
 import { z } from 'zod'
 import { ApiError, errorResponse, readJson } from '@/lib/app-auth'
@@ -59,6 +60,11 @@ export async function POST(request: Request) {
     } else if (integration.provider === 'whatsapp') {
       attempted = true
       const result = await verifyWhatsAppConnection()
+      verification = 'credentials'
+      successMessage = result.message
+    } else if (provider === 'agora') {
+      attempted = true
+      const result = await verifyAgora()
       verification = 'credentials'
       successMessage = result.message
     } else {

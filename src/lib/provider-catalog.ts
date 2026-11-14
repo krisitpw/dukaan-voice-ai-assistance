@@ -27,7 +27,7 @@ export const providerCatalog: Record<
     label: 'Sarvam AI',
     capabilities: ['stt', 'llm', 'tts'],
     fields: [{ name: 'SARVAM_API_KEY', label: 'API key' }],
-    defaults: { stt: 'saarika:v2.5', llm: 'sarvam-m', tts: 'bulbul:v2' },
+    defaults: { stt: 'saaras:v4', llm: 'sarvam-105b-conversations', tts: 'bulbul:v3' },
   },
   deepgram: {
     label: 'Deepgram',
@@ -65,6 +65,8 @@ export const providerCatalog: Record<
     fields: [
       { name: 'AGORA_APP_ID', label: 'App ID' },
       { name: 'AGORA_APP_CERTIFICATE', label: 'App certificate' },
+      { name: 'AGORA_CUSTOMER_ID', label: 'REST customer ID (optional pair)' },
+      { name: 'AGORA_CUSTOMER_SECRET', label: 'REST customer secret (optional pair)' },
     ],
     defaults: {},
   },
@@ -84,6 +86,12 @@ export function modelIssue(provider: string, capability: string, model: string):
   if (!providerCatalog[provider].capabilities.includes(capability as Capability))
     return 'This provider does not support that capability.'
   if (!model) return null
+  if (
+    provider === 'sarvam' &&
+    capability === 'llm' &&
+    !['sarvam-105b', 'sarvam-105b-conversations'].includes(model)
+  )
+    return 'Sarvam-M is deprecated. Choose sarvam-105b or sarvam-105b-conversations for the V1 chat endpoint.'
   const patterns: Partial<Record<AIProvider, Partial<Record<Capability, RegExp>>>> = {
     deepgram: { stt: /^(nova-[a-z0-9-]+|base|enhanced)$/i },
     sarvam: {

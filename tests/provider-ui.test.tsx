@@ -2,7 +2,29 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import ProviderEditor, { initialProviderSelection } from '../src/components/ProviderEditor'
+import ProviderDelete from '../src/components/ProviderDelete'
 import type { ProviderIntegration } from '../src/lib/provider-catalog'
+
+test('each provider entry has a capability-specific delete action without exposing credentials', () => {
+  const markup = renderToStaticMarkup(
+    <ProviderDelete
+      integration={
+        {
+          id: 'duplicate',
+          provider: 'sarvam',
+          capability: 'tts',
+          model: 'bulbul:v3',
+          enabled: false,
+          isDefault: false,
+        } as ProviderIntegration
+      }
+      onDeleted={async () => {}}
+    />,
+  )
+  assert.match(markup, /Delete integration/)
+  assert.match(markup, /Delete sarvam TTS/)
+  assert.doesNotMatch(markup, /Confirm delete/)
+})
 
 test('Deepgram setup renders password entry and repairs incompatible model in the form', () => {
   const integration = {
@@ -28,4 +50,18 @@ test('Deepgram setup renders password entry and repairs incompatible model in th
   assert.match(markup, /Leave a field blank to keep/)
   assert.match(markup, /Save provider/)
   assert.doesNotMatch(markup, /option value="llm"/)
+})
+
+test('Agora recovery opens the correct provider without an existing integration and explains saved credential precedence', () => {
+  assert.equal(initialProviderSelection(null, 'agora').provider, 'agora')
+  assert.equal(initialProviderSelection(null, 'agora').capability, 'transport')
+  const markup = renderToStaticMarkup(
+    <ProviderEditor defaultProvider="agora" onSaved={async () => {}} />,
+  )
+  assert.match(markup, /Repair Agora authentication/)
+  assert.match(markup, /Saved values take precedence/)
+  assert.match(markup, /temporary RTC token is not an App Certificate/)
+  assert.match(markup, /Test Agora account/)
+  assert.match(markup, /REST customer ID/)
+  assert.match(markup, /https:\/\/console.agora.io/)
 })

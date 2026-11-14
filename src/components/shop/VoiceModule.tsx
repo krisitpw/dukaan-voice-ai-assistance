@@ -417,6 +417,18 @@ export default function VoiceModule({
     <div className="voice-page">
       {header}
       <main className="content">
+        <a
+          href="/voice-test"
+          className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-green-100 bg-white px-4 py-3 text-xs text-[var(--green-dark)]"
+        >
+          <span>
+            <b>Real-time Hindi voice</b>
+            <small className="mt-1 block text-[10px] text-[var(--muted)]">
+              Sarvam AI or Agora · independent voice engines and shop drafts
+            </small>
+          </span>
+          <Icon name="arrow" size={18} />
+        </a>
         <section className="voice-content" aria-busy={state === 'processing'}>
           <span className="ai-badge">
             <Icon name="spark" size={13} /> Voice assistant

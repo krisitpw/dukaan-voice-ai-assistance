@@ -220,6 +220,30 @@ Microphone input still needs a speech-recognition provider. A speech-recognition
 
 Recording stops after a speech pause, a no-speech timeout or the 45-second maximum, and can also be stopped manually. Hindi uses Deepgram `hi`, Hinglish uses `multi`, and English retains `en-IN`. Missing or ambiguous financial values stay open for review. Intent interpretation does not save business records.
 
+## Independent voice engines
+
+The existing app now includes **Voice AI Test** at `/voice-test` and
+separate Superadmin settings for **Sarvam AI** and **Agora**, alongside the original
+manual and browser voice workflows.
+
+- Separate engine credentials, configuration, sessions and audio pipelines.
+- Real RTC/RTM client integration, scoped sessions, token renewal, live event handling
+  and observed connection/audio/latency indicators.
+- Standalone Sarvam `saaras:v4` ASR and Bulbul v3/v4 voice comparison.
+- Contextual business drafts and explicit, transaction-backed idempotent confirmation.
+- Test mode that cannot create bills, payments, expenses or stock movements.
+
+**Independent engines:** Sarvam now runs its own Saaras → Sarvam LLM → Bulbul
+pipeline. Agora runs its own managed Deepgram → OpenAI → OpenAI TTS pipeline.
+No Sarvam credentials or provider endpoints are sent to Agora. The engine
+selector stops an active session before switching; both engines share the same
+validated drafts, shop services and explicit confirmation logic.
+
+**Verification:** independent managed Agora agent creation and standalone Sarvam
+Hindi/Hinglish ASR, multiple Hindi TTS voices and HTTP streaming passed. A synthetic Chrome microphone-to-playback flow passed for Sarvam; human microphone/speaker and network interruption checks remain unverified. Agora accepted managed session requests but later reported an RTC connection error.
+
+See the **[independent engine setup, APIs, files and test report](docs/INDEPENDENT_VOICE_ENGINES.md)**.
+
 ## Integrations
 
 ### AI providers
@@ -232,12 +256,12 @@ The names below are the **model defaults implemented in this repository**, not a
 | --- | --- | --- | --- |
 | Deepgram | Speech to text | `DEEPGRAM_API_KEY` | `nova-3` |
 | OpenAI | Speech to text, understanding, text to speech | `APP_OPENAI_API_KEY` | `whisper-1`, `gpt-4o-mini`, `gpt-4o-mini-tts` |
-| Sarvam AI | Speech to text, understanding, text to speech | `SARVAM_API_KEY` | `saarika:v2.5`, `sarvam-m`, `bulbul:v2` |
+| Sarvam AI | Speech to text, understanding, text to speech | `SARVAM_API_KEY` | `saaras:v4`, `sarvam-105b-conversations`, `bulbul:v3` |
 | Google Gemini | Understanding | `APP_GEMINI_API_KEY` | `gemini-2.0-flash` |
 | Anthropic | Understanding | `APP_ANTHROPIC_API_KEY` | `claude-3-5-haiku-latest` |
 | Google Text-to-Speech | Text to speech | `GOOGLE_TTS_API_KEY` | Provider voice configuration |
 
-Agora credential configuration is present (`AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`); the shop's current recording flow uses browser audio recording and HTTP transcription, rather than an Agora real-time call session.
+Agora RTC/RTM testing is available at `/voice-test`. Configure `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`, with an optional paired `AGORA_CUSTOMER_ID` / `AGORA_CUSTOMER_SECRET` for REST authentication. The original recorded-turn workflow remains available. See the real-time guide for current live-test blockers.
 
 Saved provider credentials are **write-only** and encrypted with **AES-256-GCM**. Blank fields preserve existing credentials; server environment values are a fallback. Rotating a key clears earlier test results. Credential verification proves account/key access; a successful service test is a separate result.
 
@@ -367,8 +391,8 @@ Errors use a structured `{ ok: false, error: { code, message } }` response. Acti
 | --- | --- |
 | TypeScript | Passed |
 | Optimized production build | Passed; `/` and `/superadmin` static, authenticated APIs dynamic |
-| Focused regression checks | **38 passed**: 12 shop/voice, 9 MySQL, 8 provider, 6 integration, 1 provider form, 2 auth-request |
-| Running application HTTP checks | **35 passed**, including the explicitly approved live synthetic-transcription check |
+| Focused regression checks | **66 passed** across database, provider, integration, shop and independent voice-engine suites |
+| Running application HTTP checks | 52 earlier shop checks; 18 independent-engine checks passed, with the live Agora RTC gate explicitly blocked |
 | Deepgram service check | Approved 2.3-second synthetic phrase transcribed through the app and became a safe sales-report command |
 | Public app entry points | `/`, `/superadmin` and `/manifest.webmanifest` returned HTTP 200 |
 | Hindi/English invoice | A 70-item invoice generated a valid four-page PDF |
@@ -382,6 +406,8 @@ A configured local test database is required for database-backed suites. Prefer 
 ```sh
 pnpm typecheck
 pnpm test:shop-ui
+pnpm test:voice
+pnpm test:voice-ui
 pnpm test:mysql
 pnpm test:providers
 pnpm test:integrations
@@ -396,7 +422,7 @@ With the app running, check the HTTP workflows:
 node --conditions=react-server --import tsx scripts/verify-shop-modules.ts
 ```
 
-The default HTTP check uses a temporary shop and cleans up its records. It does not send live AI, SMS or WhatsApp requests. The recorded 35-check run included an optional, separately approved synthetic speech sample; the default run has 33 checks. Real provider requests can incur charges.
+The independent-engine metadata check uses a temporary shop and cleans it up without external provider calls. The full shop script now requires VOICE_LIVE=1 because enabled intent providers may receive synthetic fixture commands. The earlier 35-check run included an optional, separately approved Deepgram synthetic speech sample. The independent-engine metadata run makes no provider request. Live provider checks require VOICE_LIVE=1 and can incur charges.
 
 ### Verification limits
 
@@ -427,6 +453,7 @@ The default HTTP check uses a temporary shop and cleans up its records. It does 
 
 ## Documentation
 
+- [Independent Sarvam AI and Agora setup and verification](docs/INDEPENDENT_VOICE_ENGINES.md)
 - [Detailed local setup](docs/SETUP.md)
 - [Latest Voice and UI repair evidence](docs/VOICE_UI_REPAIR.md)
 - [Shopkeeper and integration behaviour](docs/SHOP_MODULE_REPAIR.md)

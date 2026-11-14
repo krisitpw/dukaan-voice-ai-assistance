@@ -5,6 +5,10 @@ import { readFile } from 'node:fs/promises'
 import { randomUUID, randomBytes } from 'node:crypto'
 import { periodRange } from '../src/lib/shop-utils'
 const { getPool } = await import('../src/lib/mysql/database')
+if (process.env.VOICE_LIVE !== '1')
+  throw new Error(
+    'Configured providers may receive synthetic test commands. Set VOICE_LIVE=1 to opt in, or use verify-independent-voice.ts for non-live session checks.',
+  )
 const base = process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'
 let cookie = '',
   userId: string | undefined,
@@ -286,6 +290,156 @@ try {
       'live transcription reaches a safe sales-report command',
     )
   }
+  const voiceStatus = await call('/app-api/voice/session/status')
+  ok(
+    voiceStatus.status === 200 &&
+      voiceStatus.data.engines?.sarvam &&
+      voiceStatus.data.engines?.agora,
+    'voice readiness exposes configuration without credentials',
+  )
+  ok(
+    (await call('/app-api/voice/test/agora', {})).status === 401,
+    'shop sessions cannot execute platform-only Agora account tests',
+  )
+  const testStartId = randomUUID()
+  const testSession = await call('/app-api/voice/session/start', {
+    requestId: testStartId,
+    transport: 'browser',
+    mode: 'test',
+    language: 'hi',
+  })
+  ok(
+    testSession.status === 200 &&
+      testSession.data.mode === 'test' &&
+      testSession.data.transport === 'browser',
+    'read-only browser test session starts',
+  )
+  const repeatedStart = await call('/app-api/voice/session/start', {
+    requestId: testStartId,
+    transport: 'browser',
+    mode: 'test',
+    language: 'hi',
+  })
+  ok(
+    repeatedStart.status === 200 && repeatedStart.data.sessionId === testSession.data.sessionId,
+    'session-start request is idempotent',
+  )
+  const concurrentStart = await call('/app-api/voice/session/start', {
+    requestId: randomUUID(),
+    transport: 'browser',
+    mode: 'test',
+    language: 'hi',
+  })
+  ok(concurrentStart.status === 409, 'another active session is rejected')
+  const greetId = randomUUID(),
+    greetBody = { sessionId: testSession.data.sessionId, turnId: greetId, text: 'नमस्ते' }
+  const conversationGreeting = await call('/app-api/voice/conversation/turn', greetBody)
+  ok(
+    conversationGreeting.status === 200 && conversationGreeting.data.saved === false,
+    'contextual conversation responds without writing records',
+  )
+  ok(
+    (await call('/app-api/voice/conversation/turn', greetBody)).status === 200,
+    'replayed conversation turn is safe',
+  )
+  const testDraft = await call('/app-api/voice/conversation/turn', {
+    sessionId: testSession.data.sessionId,
+    turnId: randomUUID(),
+    text: 'naya bill banao',
+  })
+  ok(testDraft.status === 200 && testDraft.data.draft, 'voice test can preview a draft')
+  ok(
+    (
+      await call('/app-api/voice/conversation/confirm', {
+        sessionId: testSession.data.sessionId,
+        revision: testDraft.data.draft.revision,
+        confirmation: 'yes',
+      })
+    ).status === 403,
+    'voice test mode rejects financial confirmation',
+  )
+  ok(
+    (await call('/app-api/voice/session/refresh-token', { sessionId: testSession.data.sessionId }))
+      .status === 409,
+    'browser sessions cannot request RTC tokens',
+  )
+  ok(
+    (await call('/app-api/voice/session/stop', { sessionId: testSession.data.sessionId }))
+      .status === 200,
+    'voice test session stops',
+  )
+  ok(
+    (await call('/app-api/voice/session/stop', { sessionId: testSession.data.sessionId }))
+      .status === 200,
+    'voice stop is idempotent',
+  )
+  const shopVoice = await call('/app-api/voice/session/start', {
+    requestId: randomUUID(),
+    transport: 'browser',
+    mode: 'shop',
+    language: 'hi',
+  })
+  ok(shopVoice.status === 200, 'shop conversation starts under existing subscription')
+  const shopDraft = await call('/app-api/voice/conversation/turn', {
+    sessionId: shopVoice.data.sessionId,
+    turnId: randomUUID(),
+    text: 'new bill banao',
+  })
+  const revision = shopDraft.data.draft.revision
+  ok(
+    (
+      await call('/app-api/voice/conversation/confirm', {
+        sessionId: shopVoice.data.sessionId,
+        revision,
+        confirmation: 'no',
+      })
+    ).status === 422,
+    'negation cannot save a voice bill',
+  )
+  ok(
+    (
+      await call('/app-api/voice/conversation/confirm', {
+        sessionId: shopVoice.data.sessionId,
+        revision,
+        confirmation: 'yes',
+        edits: { shop: 'forbidden-override' },
+      })
+    ).status === 422,
+    'voice draft edits reject server-owned fields',
+  )
+  const confirmBody = {
+    sessionId: shopVoice.data.sessionId,
+    revision,
+    confirmation: 'हाँ',
+    edits: {
+      items: [{ product: product.id, name: product.name, quantity: 1, unit: 'kg', unitPrice: 25 }],
+    },
+  }
+  const [confirmOne, confirmTwo] = await Promise.all([
+    call('/app-api/voice/conversation/confirm', confirmBody),
+    call('/app-api/voice/conversation/confirm', confirmBody),
+  ])
+  ok(
+    confirmOne.status === 200 &&
+      confirmTwo.status === 200 &&
+      confirmOne.data.recordId === confirmTwo.data.recordId,
+    'simultaneous confirmations create exactly one bill',
+  )
+  const voiceBillId = confirmOne.data.recordId
+  await call(`/app-api/data/bills/${voiceBillId}`, { paymentStatus: 'cancelled' }, 'PATCH')
+  ok(
+    (await call('/app-api/voice/session/status?sessionId=' + randomUUID())).status === 404,
+    'voice session IDs are ownership-checked',
+  )
+  ok(
+    (await call('/app-api/voice/tools/' + shopVoice.data.sessionId, {})).status === 401,
+    'Agora tool callback requires a bound service capability',
+  )
+  ok(
+    (await call('/app-api/voice/session/stop', { sessionId: shopVoice.data.sessionId })).status ===
+      200,
+    'shop conversation stops without retaining transcript context',
+  )
   result = await call('/app-api/backup')
   ok(
     result.status === 200 &&
@@ -326,7 +480,7 @@ try {
     'OTP public setup excludes private service-account material',
   )
   console.log(
-    `${checks} module HTTP checks passed. No real SMS or WhatsApp message was sent. ${process.env.VOICE_SAMPLE_PATH ? 'Only the approved synthetic phrase was sent for live transcription.' : 'No AI provider request was sent.'}`,
+    `${checks} module HTTP checks passed. No real SMS or WhatsApp message was sent. Configured AI providers may have received synthetic fixture commands under VOICE_LIVE=1.`,
   )
 } finally {
   const db = getPool()
@@ -336,6 +490,11 @@ try {
       shopId = rows[0]?.id
     }
     if (shopId) {
+      await db.execute(
+        'DELETE actions FROM dukaan_voice_actions actions INNER JOIN dukaan_voice_sessions sessions ON actions.sessionId=sessions.id WHERE sessions.shop=?',
+        [shopId],
+      )
+      await db.execute('DELETE FROM dukaan_voice_sessions WHERE shop=?', [shopId])
       for (const table of [
         'whatsapp_messages',
         'bill_items',

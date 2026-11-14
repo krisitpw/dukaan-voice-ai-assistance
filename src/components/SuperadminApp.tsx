@@ -1,8 +1,10 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import VoiceProviderSettings from './voice/VoiceProviderSettings'
 import ProviderEditor from './ProviderEditor'
 import ProviderTest from './ProviderTest'
+import ProviderDelete from './ProviderDelete'
 import ServiceIntegrationEditor from './ServiceIntegrationEditor'
 import { modelIssue, type ProviderIntegration as PlatformIntegration } from '@/lib/provider-catalog'
 import type {
@@ -20,6 +22,7 @@ const navigation = [
   { id: 'subscriptions', label: 'Subscriptions', icon: 'card' },
   { id: 'plans', label: 'Plans & pricing', icon: 'layers' },
   { id: 'integrations', label: 'AI providers', icon: 'spark' },
+  { id: 'voice-engines', label: 'AI Voice Engines', icon: 'mic' },
   { id: 'whatsapp', label: 'WhatsApp', icon: 'chat' },
   { id: 'firebase', label: 'Authentication', icon: 'shield' },
   { id: 'usage', label: 'Usage analytics', icon: 'chart' },
@@ -201,10 +204,17 @@ export default function SuperadminApp() {
   const [pages, setPages] = useState(1)
   const [modal, setModal] = useState<'plan' | 'integration' | 'subscription' | null>(null)
   const [editing, setEditing] = useState<Plan | PlatformIntegration | null>(null)
+  const [providerPreset, setProviderPreset] = useState<'agora' | 'sarvam' | undefined>()
+  const configureAgora = () => {
+    setProviderPreset('agora')
+    setEditing((rows as PlatformIntegration[]).find((row) => row.provider === 'agora') || null)
+    setModal('integration')
+  }
   const [detail, setDetail] = useState<Shop | null>(null)
   const [detailUsage, setDetailUsage] = useState<UsageEvent[]>([])
   const [menu, setMenu] = useState(false)
   const [testing, setTesting] = useState<PlatformIntegration | null>(null)
+  const [testingId, setTestingId] = useState<string | null>(null)
   const [configured, setConfigured] = useState<Record<string, boolean>>({})
   const title = navigation.find((item) => item.id === view)!.label
   const load = useCallback(async () => {
@@ -214,7 +224,9 @@ export default function SuperadminApp() {
     try {
       if (view === 'overview') setOverview(await api('overview'))
       else {
-        const resource = view === 'whatsapp' || view === 'firebase' ? 'integrations' : view
+        const resource = ['whatsapp', 'firebase', 'voice-engines'].includes(view)
+          ? 'integrations'
+          : view
         const data = await api(
           `${resource}?page=${page}&search=${encodeURIComponent(search)}&status=${status}`,
         )
@@ -248,14 +260,21 @@ export default function SuperadminApp() {
   async function mutate(path: string, body: unknown, success: string) {
     setError('')
     setMessage('')
+    if (path === 'test') setTestingId((body as { id: string }).id)
     try {
       await api(path, body)
       setMessage(success)
       await load()
       return true
     } catch (error) {
-      setError(error instanceof Error ? error.message : 'Request failed.')
+      const failure = error instanceof Error ? error.message : 'Request failed.'
+      // The server records failed connection tests too. Refresh before restoring
+      // the error so the card cannot keep displaying its previous status.
+      if (path === 'test') await load()
+      setError(failure)
       return false
+    } finally {
+      if (path === 'test') setTestingId(null)
     }
   }
   const select = (next: View) => {
@@ -420,6 +439,7 @@ export default function SuperadminApp() {
                     className={primary}
                     onClick={() => {
                       setEditing(null)
+                      setProviderPreset(undefined)
                       setModal(
                         view === 'plans'
                           ? 'plan'
@@ -445,7 +465,20 @@ export default function SuperadminApp() {
               role="alert"
               className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-red-100 bg-red-50 p-4 text-sm text-red-700"
             >
-              {error}
+              <div className="flex-1">
+                {error}
+                {user &&
+                  view === 'integrations' &&
+                  /Agora.*(?:authentication|App ID|Certificate)/.test(error) && (
+                    <button
+                      type="button"
+                      onClick={configureAgora}
+                      className="mt-2 block font-bold underline"
+                    >
+                      Update Agora credentials
+                    </button>
+                  )}
+              </div>
               <button aria-label="Dismiss error" onClick={() => setError('')}>
                 <Glyph name="close" size={16} />
               </button>
@@ -476,6 +509,19 @@ export default function SuperadminApp() {
                 <p role="status" className="mb-4 text-xs text-zinc-400">
                   Updating platform data…
                 </p>
+              )}
+              {['integrations', 'voice-engines'].includes(view) && (
+                <VoiceProviderSettings
+                  onConfigureAgora={configureAgora}
+                  onConfigureSarvam={() => {
+                    setProviderPreset('sarvam')
+                    setEditing(
+                      (rows as PlatformIntegration[]).find((row) => row.provider === 'sarvam') ||
+                        null,
+                    )
+                    setModal('integration')
+                  }}
+                />
               )}
               {view === 'overview' && overview && (
                 <>
@@ -810,6 +856,12 @@ export default function SuperadminApp() {
                       supported.
                     </p>
                   </div>
+                  {view === 'integrations' && (
+                    <p className="mb-5 text-xs leading-6 text-zinc-500">
+                      Each card enables one capability. Sarvam STT, LLM and TTS share one saved API
+                      key. Keep one entry per capability you use; delete duplicate entries below.
+                    </p>
+                  )}
                   <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
                     {(rows as PlatformIntegration[])
                       .filter((item) =>
@@ -918,6 +970,7 @@ export default function SuperadminApp() {
                             <button
                               className={`${secondary} flex-1 text-xs`}
                               disabled={
+                                testingId !== null ||
                                 !configured[item.id] ||
                                 Boolean(
                                   modelIssue(item.provider, item.capability, item.model || ''),
@@ -938,9 +991,18 @@ export default function SuperadminApp() {
                                     )
                               }
                             >
-                              Test connection
+                              {testingId === item.id ? 'Testing…' : 'Test connection'}
                             </button>
                           </div>
+                          <ProviderDelete
+                            integration={item}
+                            onDeleted={async () => {
+                              await load()
+                              setMessage(
+                                'Integration deleted. Shared provider credentials were preserved.',
+                              )
+                            }}
+                          />
                         </section>
                       ))}
                   </div>
@@ -1005,9 +1067,15 @@ export default function SuperadminApp() {
                   save={(data) => mutate('settings', data, 'System settings saved.')}
                 />
               )}
-              {!['overview', 'plans', 'integrations', 'whatsapp', 'firebase', 'settings'].includes(
-                view,
-              ) && (
+              {![
+                'overview',
+                'plans',
+                'integrations',
+                'voice-engines',
+                'whatsapp',
+                'firebase',
+                'settings',
+              ].includes(view) && (
                 <div className="mt-5 flex items-center justify-between text-xs text-zinc-400">
                   <span>
                     Page {page} of {pages}
@@ -1069,8 +1137,9 @@ export default function SuperadminApp() {
                 await load()
               }}
             />
-          ) : modal === 'integration' && view === 'integrations' ? (
+          ) : modal === 'integration' && ['integrations', 'voice-engines'].includes(view) ? (
             <ProviderEditor
+              defaultProvider={providerPreset}
               integration={editing as PlatformIntegration | null}
               onSaved={async () => {
                 setModal(null)
@@ -1107,6 +1176,7 @@ export default function SuperadminApp() {
         <Modal title="Test speech provider" close={() => setTesting(null)}>
           <ProviderTest
             integration={testing}
+            onFailure={load}
             onSuccess={async (message) => {
               setTesting(null)
               setError('')

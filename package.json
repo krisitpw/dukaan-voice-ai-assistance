@@ -20,7 +20,9 @@
     "test:providers": "node --conditions=react-server --import tsx --test tests/providers.test.ts",
     "test:provider-ui": "node --import tsx --test tests/provider-ui.test.tsx",
     "test:integrations": "node --conditions=react-server --import tsx --test tests/integrations.test.ts",
-    "test:shop-ui": "node --import tsx --test tests/shop-ui.test.tsx"
+    "test:shop-ui": "node --import tsx --test tests/shop-ui.test.tsx",
+    "test:voice": "node --conditions=react-server --import tsx --test tests/voice.test.ts",
+    "test:voice-ui": "node --import tsx --test tests/voice-ui.test.tsx"
   },
   "dependencies": {
     "@payloadcms/figma": "1.0.0-beta.1",
@@ -31,6 +33,11 @@
     "@payloadcms/translations": "4.0.0-beta.7",
     "@payloadcms/ui": "4.0.0-beta.7",
     "@pdf-lib/fontkit": "^1.1.1",
+    "agora-agent-client-toolkit": "2.10.0",
+    "agora-agents": "3.0.0-alpha.4",
+    "agora-rtc-sdk-ng": "4.24.9",
+    "agora-rtm": "2.3.0",
+    "agora-token": "2.0.7",
     "better-auth": "^1.7.23",
     "dotenv": "^18.0.10",
     "firebase": "^13.3.0",

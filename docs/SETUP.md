@@ -168,3 +168,18 @@ The later Home/Voice and shopkeeper design repair is documented in
 `VOICE_UI_REPAIR.md`. It includes expanded reviewed shop commands and an
 approved live Deepgram synthetic-transcription check. Refresh the browser after
 loading a new local production build to receive the updated interface.
+
+## Independent Sarvam AI and Agora voice engines
+
+See [INDEPENDENT_VOICE_ENGINES.md](INDEPENDENT_VOICE_ENGINES.md) for the new `/voice-test` entry,
+Superadmin voice settings, independent provider models/voices, optional Agora
+REST credentials, migration 005, session/token APIs, privacy and the complete
+manual test checklist. The account check currently fails with 401 InvalidToken;
+Sarvam/LLM keys still need configuration. A build or account check does not
+prove an RTC agent join or audio exchange.
+
+## Independent voice engines
+
+The current engine-specific settings, credentials, endpoints, setup and tests are
+documented in [INDEPENDENT_VOICE_ENGINES.md](INDEPENDENT_VOICE_ENGINES.md). Sarvam
+and Agora never share a voice pipeline. The former combined setup is historical.

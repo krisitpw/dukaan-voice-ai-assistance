@@ -11,6 +11,7 @@ import {
 } from './integration-catalog'
 import {
   normalizeIntegrationCredential,
+  validateAgoraProjectCredentials,
   parseFirebaseConfiguration,
 } from './integration-validation'
 
@@ -128,6 +129,18 @@ export async function saveProviderCredentials(
   connection: PoolConnection,
 ) {
   const validated = validateCredentialInput(provider, input)
+  if (provider === 'agora' && validated.entries.length) {
+    const submitted = new Map(validated.entries)
+    const status = await credentialStatus('agora', connection)
+    const effective = async (name: string) =>
+      submitted.get(name) ??
+      (status.fields.some((field) => field.name === name && field.configured)
+        ? await resolveCredential('agora', name, connection)
+        : undefined)
+    const appId = await effective('AGORA_APP_ID'),
+      certificate = await effective('AGORA_APP_CERTIFICATE')
+    if (appId && certificate) validateAgoraProjectCredentials(appId, certificate)
+  }
   for (const [name, value] of validated.entries) {
     const encrypted = encryptCredential(validated.provider, name, value)
     await connection.execute(

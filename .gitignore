@@ -9,7 +9,7 @@ build/
 next-env.d.ts
 *.tsbuildinfo
 *-debug.log*
-logs/
+/logs/
 *.log
 .claude-replay.*
 .figma/runtime/
