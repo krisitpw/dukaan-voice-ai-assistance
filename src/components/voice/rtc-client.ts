@@ -1,5 +1,6 @@
 import type { IAgoraRTCClient, IMicrophoneAudioTrack, IRemoteAudioTrack } from 'agora-rtc-sdk-ng'
 import type { RTMClient } from 'agora-rtm'
+import { normalizeTranscripts } from '@/lib/voice/transcripts'
 export type RTCSession = {
   sessionId: string
   appId: string
@@ -16,6 +17,7 @@ export type RTCCallbacks = {
   microphone: () => void
   transcripts: (value: LiveTranscript[]) => void
   audio: () => void
+  speaking: (value: boolean) => void
   interrupted: () => void
   metrics: (value: unknown) => void
   error: (message: string) => void
@@ -50,6 +52,7 @@ export async function connectRTC(
     destroyed = false,
     timer: ReturnType<typeof setInterval> | undefined,
     audioSeen = false,
+    isMuted = false,
     renewing: Promise<void> | null = null
   const toolkit = await kit.AgoraVoiceAI.init({
     rtcEngine: client,
@@ -95,7 +98,17 @@ export async function connectRTC(
     }
     // Repeat logout/leave after any in-flight login/join settles. A cancelled
     // startup must not later publish a microphone or retain a connection.
-    await Promise.allSettled([client.leave(), rtm.logout()])
+    await Promise.allSettled([
+      client.leave(),
+      (async () => {
+        try {
+          await rtm.unsubscribe(session.channel)
+        } catch {
+          /* Login/subscription may still be pending during cancellation. */
+        }
+        await rtm.logout()
+      })(),
+    ])
   }
   const assertOpen = () => {
     if (closed || signal?.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -129,6 +142,7 @@ export async function connectRTC(
       await client.subscribe(user, type)
       if (closed) return
       remote = user.audioTrack
+      remote?.setVolume(isMuted ? 0 : 100)
       remote?.play()
       events.agent(true)
     } catch {
@@ -136,21 +150,16 @@ export async function connectRTC(
     }
   })
   toolkit.on(kit.AgoraVoiceAIEvents.TRANSCRIPT_UPDATED, (items) =>
-    events.transcripts(
-      items
-        .filter((item) => item.uid === session.uid || item.uid === session.agentUid)
-        .slice(-24)
-        .map((item) => ({
-          uid: item.uid,
-          turn_id: item.turn_id,
-          text: item.text.slice(0, 4000),
-          status: item.status,
-        })),
-    ),
+    events.transcripts(normalizeTranscripts(items, session.uid, session.agentUid)),
   )
-  toolkit.on(kit.AgoraVoiceAIEvents.AGENT_INTERRUPTED, () => events.interrupted())
+  toolkit.on(kit.AgoraVoiceAIEvents.AGENT_INTERRUPTED, () => {
+    events.speaking(false)
+    events.interrupted()
+  })
   toolkit.on(kit.AgoraVoiceAIEvents.AGENT_SPEAKING_CHANGED, (_uid, speaking) => {
-    if (speaking) remote?.setVolume(100)
+    if (String(_uid) !== session.agentUid) return
+    if (speaking) remote?.setVolume(isMuted ? 0 : 100)
+    events.speaking(speaking)
   })
   toolkit.on(kit.AgoraVoiceAIEvents.AGENT_ERROR, () =>
     events.error(
@@ -163,6 +172,10 @@ export async function connectRTC(
     await rtm.login({ token: session.token })
     assertOpen()
     await toolkit.subscribeMessage(session.channel)
+    assertOpen()
+    // The toolkit binds listeners but does not subscribe the RTM SDK itself.
+    // Without this subscription, channel transcripts/activity never arrive.
+    await rtm.subscribe(session.channel, { withMessage: true, withPresence: true })
     assertOpen()
     // The server token uses the UID account form; RTC and RTM identities must match.
     await client.join(session.appId, session.channel, session.token, session.uid)
@@ -191,10 +204,12 @@ export async function connectRTC(
       leave,
       mute: async (value) => {
         await mic?.setMuted(value)
+        isMuted = value
+        remote?.setVolume(value ? 0 : 100)
       },
       stopPlayback: () => remote?.setVolume(0),
       resumePlayback: () => {
-        remote?.setVolume(100)
+        remote?.setVolume(isMuted ? 0 : 100)
         remote?.play()
       },
       renew,

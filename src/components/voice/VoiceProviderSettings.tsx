@@ -2,7 +2,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Field, input, button, secondaryButton, shopAPI, ErrorBox } from '../shop/client'
 import {
-  agoraVoices,
   defaultAgoraEngine,
   defaultSarvamEngine,
   comparisonSentences,
@@ -12,9 +11,11 @@ import { v3Voices, v4Voices } from '@/lib/voice/catalog'
 export default function VoiceProviderSettings({
   onConfigureAgora,
   onConfigureSarvam,
+  onConfigureMurf,
 }: {
   onConfigureAgora?: () => void
   onConfigureSarvam?: () => void
+  onConfigureMurf?: () => void
 }) {
   const [tab, setTab] = useState('sarvam'),
     [sarvam, setSarvam] = useState(defaultSarvamEngine),
@@ -119,11 +120,11 @@ export default function VoiceProviderSettings({
       {['sarvam', 'agora'].includes(tab) && (
         <>
           <div className="rounded-xl bg-zinc-50 p-4 text-xs leading-6">
-            <b>{engine === 'sarvam' ? 'Sarvam-only pipeline' : 'Agora-only managed pipeline'}</b>
+            <b>{engine === 'sarvam' ? 'Sarvam-only pipeline' : 'Agora ARES + Murf pipeline'}</b>
             <p>
               {engine === 'sarvam'
                 ? 'Microphone → Saaras → Sarvam LLM → Bulbul → speaker. No Agora transport or keys.'
-                : 'Microphone → Agora RTC agent → managed Deepgram ASR → managed OpenAI LLM/TTS → speaker. No Sarvam configuration or keys. Managed models consume Agora account credits.'}
+                : 'Microphone → Agora RTC agent → Agora ARES Hindi recognition → Agora-managed OpenAI LLM → Murf Falcon 2.1 Hindi speech → speaker. TTS runs inside the same Agora session with interruption support.'}
             </p>
             <button
               className={`${secondaryButton} mt-3`}
@@ -192,22 +193,22 @@ export default function VoiceProviderSettings({
               </>
             ) : (
               <>
-                {select(
-                  'Agora-managed ASR · Deepgram',
-                  agora.asrModel,
-                  ['nova-3', 'nova-2'],
-                  (value) => setAgora({ ...agora, asrModel: value as typeof agora.asrModel }),
-                )}
+                <p className="rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-xs leading-6 text-emerald-900">
+                  <b>Agora ARES · built-in Hindi recognition</b><br />No Deepgram provider, account or API key is used. Agora manages this speech-recognition stage.
+                </p>
                 {select(
                   'Agora-managed LLM · OpenAI',
                   agora.llmModel,
                   ['gpt-4.1-mini', 'gpt-4o-mini', 'gpt-5-mini', 'gpt-5-nano'],
                   (value) => setAgora({ ...agora, llmModel: value as typeof agora.llmModel }),
                 )}
-                {select('Agora-managed TTS · OpenAI', agora.ttsModel, ['tts-1'], () => {})}
-                {select('Agora voice', agora.voice, agoraVoices, (value) =>
-                  setAgora({ ...agora, voice: value as typeof agora.voice }),
-                )}
+                <div className="rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-xs leading-6 text-emerald-900">
+                  <b className="block">Murf Falcon 2.1 · Hindi speech</b>
+                  Voice, Hindi locale, rate, pitch, endpoint and encrypted API key are configured in AI Providers.
+                  <button type="button" className={`${secondaryButton} mt-2`} onClick={onConfigureMurf}>
+                    Configure Murf TTS
+                  </button>
+                </div>
                 {select('Agora ASR language', agora.language, ['hi', 'en', 'multi'], (value) =>
                   setAgora({ ...agora, language: value as typeof agora.language }),
                 )}

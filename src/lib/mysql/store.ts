@@ -5,6 +5,7 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import type { Config } from '@/payload-types'
 import { getPool, transaction } from './database'
 import { ApiError } from '../api-error'
+import { calculateBillAmounts } from '../bill-calculations'
 import {
   schemas,
   tables,
@@ -538,15 +539,16 @@ export class MySQLStore {
             'PAYMENT_REQUIRED',
             'Create a due bill and record the received payment.',
           )
-        const items: (Data & { total: number })[] = (data.items as Data[]).map((item) => ({
+        const sourceItems = data.items as Array<
+          Data & { quantity: number; unitPrice: number; discount: number }
+        >
+        const amounts = calculateBillAmounts(sourceItems, Number(data.discount))
+        const items: (Data & { total: number })[] = sourceItems.map((item, index) => ({
           ...item,
-          total: round(
-            Math.max(0, Number(item.quantity) * Number(item.unitPrice) - Number(item.discount)),
-          ),
+          total: amounts.lineTotals[index],
         }))
         delete data.items
-        const subtotal = round(items.reduce((sum, item) => sum + item.total, 0)),
-          total = round(Math.max(0, subtotal - Number(data.discount)))
+        const { subtotal, total } = amounts
         id = await store.insert(c, {
           ...data,
           subtotal,
@@ -812,14 +814,15 @@ export class MySQLStore {
             )
           const data = schemas[c].parse(input) as Data
           if (c === 'bills') {
-            const items = (data.items as Data[]).map((item) => ({
+            const sourceItems = data.items as Array<
+              Data & { quantity: number; unitPrice: number; discount: number }
+            >
+            const amounts = calculateBillAmounts(sourceItems, Number(data.discount))
+            const items = sourceItems.map((item, index) => ({
               ...item,
-              total: round(
-                Math.max(0, Number(item.quantity) * Number(item.unitPrice) - Number(item.discount)),
-              ),
+              total: amounts.lineTotals[index],
             }))
-            const subtotal = round(items.reduce((sum, item) => sum + item.total, 0)),
-              total = round(Math.max(0, subtotal - Number(data.discount)))
+            const { subtotal, total } = amounts
             const amount = z.number().finite().min(0).max(total)
             if (Math.abs(Number(raw.total) - total) > 0.0001 || !Number.isFinite(Number(raw.total)))
               throw new ApiError(

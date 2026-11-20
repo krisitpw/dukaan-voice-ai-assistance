@@ -3,6 +3,7 @@ import { voiceSessionStatus } from '@/lib/voice/sessions'
 import { engineReadiness } from '@/lib/voice/engine-status'
 import { sessionIdSchema } from '@/lib/voice/catalog'
 import { privateJSON } from '@/lib/voice/http'
+import { findActiveVoiceSession } from '@/lib/voice/repository'
 export async function GET(request: Request) {
   try {
     const user = await requireAppUser(),
@@ -13,6 +14,7 @@ export async function GET(request: Request) {
         : {
             ok: true,
             language: user.language,
+            activeSession: await findActiveVoiceSession(user),
             ...(await engineReadiness()),
           },
     )

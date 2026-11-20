@@ -3,16 +3,17 @@
 import { StockModule, CustomersModule, ExpensesModule } from './shop/BusinessModules'
 import { InvoiceModule } from './shop/InvoiceModules'
 import ReportsModule from './shop/ReportsModule'
-import VoiceModule from './shop/VoiceModule'
+import VoiceAITest from './voice/VoiceAITest'
 import SettingsModule from './shop/SettingsModule'
 import { DashboardModule, BillsModule } from './shop/DashboardModules'
 import { authenticationRequest } from '@/lib/auth-request'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { setOfflineWorkspace } from '@/lib/offline-store'
 import PhoneSignIn from './PhoneSignIn'
 import PasswordRecovery from './PasswordRecovery'
 
 import { Icon, type IconName } from './shop/ShopIcon'
+import { shopAPI, notifyShopRecordsChanged } from './shop/client'
 
 type Screen =
   | 'home'
@@ -92,7 +93,7 @@ function BottomNav({ screen, go }: { screen: Screen; go: (s: Screen) => void }) 
     { id: 'reports', label: 'Reports', icon: 'chart' },
   ]
   return (
-    <nav className="bottom-nav">
+    <nav className={`bottom-nav ${screen === 'voice' ? 'voice-wide-nav' : ''}`}>
       {nav.map((n) => (
         <button
           key={n.id}
@@ -145,18 +146,111 @@ function Home({ go }: { go: Go }) {
     />
   )
 }
-function Voice({ go }: { go: Go }) {
+function VoiceHeader({ go }: { go: Go }) {
+  const [online, setOnline] = useState(true)
+  const [shopName, setShopName] = useState('Your shop')
+  useEffect(() => {
+    let active = true
+    const updateConnection = () => setOnline(navigator.onLine)
+    updateConnection()
+    window.addEventListener('online', updateConnection)
+    window.addEventListener('offline', updateConnection)
+    void shopAPI('/app-api/account')
+      .then((account) => {
+        if (active && typeof account.shop?.name === 'string') setShopName(account.shop.name)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      window.removeEventListener('online', updateConnection)
+      window.removeEventListener('offline', updateConnection)
+    }
+  }, [])
   return (
-    <VoiceModule
-      header={
-        <Header
-          title="Dukaan AI"
-          subtitle="Hindi · Hinglish · English"
-          onSettings={() => go('settings')}
-        />
-      }
-      onBill={(id) => go('invoice', id)}
-    />
+    <header className="voice-topbar">
+      <div className="voice-brand">
+        <span className="voice-brand-icon">
+          <Icon name="store" size={22} />
+        </span>
+        <span>
+          <b>Dukaan Dost AI</b>
+          <small>Aapka AI Dukaan Saathi</small>
+        </span>
+      </div>
+      <div className="voice-topbar-actions">
+        <span className={`voice-connection ${online ? 'is-online' : 'is-offline'}`}>
+          <i /> {online ? 'Online' : 'Offline'}
+        </span>
+        <button
+          type="button"
+          className="voice-shop-pill"
+          onClick={() => go('settings')}
+          aria-label={`Shop settings for ${shopName}`}
+        >
+          <Icon name="store" size={16} />
+          <span>{shopName}</span>
+          <Icon name="chevron" size={13} />
+        </button>
+      </div>
+    </header>
+  )
+}
+function Voice({
+  go,
+  visible,
+  onRecordsChanged,
+}: {
+  go: Go
+  visible: boolean
+  onRecordsChanged: () => void
+}) {
+  const [savedBillId, setSavedBillId] = useState<string | null>(null)
+  const [savedBillNumber, setSavedBillNumber] = useState<string | null>(null)
+  const savedBill = async (id: string) => {
+    setSavedBillId(id)
+    setSavedBillNumber(null)
+    try {
+      const result = await shopAPI(`/app-api/data/bills/${encodeURIComponent(id)}`)
+      if (typeof result.doc?.invoiceNumber === 'string')
+        setSavedBillNumber(result.doc.invoiceNumber)
+    } catch {
+      // Keep the saved confirmation visible even when the invoice number cannot be reloaded.
+    }
+  }
+  return (
+    <>
+      {visible && <VoiceHeader go={go} />}
+      {visible && savedBillId && (
+        <div className="voice-saved-bill" role="status">
+          <span>
+            {savedBillNumber
+              ? `Bill ${savedBillNumber} saved successfully.`
+              : 'Bill saved successfully.'}
+          </span>
+          <button type="button" onClick={() => go('invoice', savedBillId)}>
+            View bill
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss saved bill notice"
+            onClick={() => {
+              setSavedBillId(null)
+              setSavedBillNumber(null)
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      <VoiceAITest
+        embedded
+        visible={visible}
+        onBill={savedBill}
+        onNavigate={go}
+        onRecordsChanged={onRecordsChanged}
+        onNavigateToBills={() => go('bills')}
+      />
+    </>
   )
 }
 function Bills({ go }: { go: Go }) {
@@ -424,6 +518,7 @@ export default function App() {
   const [session, setSession] = useState<'loading' | 'signed-in' | 'signed-out'>('loading')
   const [screen, setScreen] = useState<Screen>('home')
   const [selectedBillId, setSelectedBillId] = useState<string | null>(null)
+  const recordsChanged = useCallback(() => notifyShopRecordsChanged(), [])
   const loadSession = async () => {
     try {
       const response = await fetch('/app-api/auth/me', { cache: 'no-store' })
@@ -467,17 +562,17 @@ export default function App() {
     }
     void loadSession()
   }, [])
-  const go = (s: Screen, id?: string) => {
+  const go = useCallback((s: Screen, id?: string) => {
     if (id) setSelectedBillId(id)
     setScreen(s)
     window.scrollTo({ top: 0, behavior: 'smooth' })
-  }
+  }, [])
   const page = useMemo(() => {
     switch (screen) {
       case 'home':
         return <Home go={go} />
       case 'voice':
-        return <Voice go={go} />
+        return null
       case 'bills':
         return <Bills go={go} />
       case 'invoice':
@@ -509,8 +604,9 @@ export default function App() {
   if (session === 'signed-out') return <AuthScreen onAuthenticated={() => void loadSession()} />
   return (
     <div className="app-shell">
-      <div className="app">
-        {page}
+      <div className={`app ${screen === 'voice' ? 'voice-app' : ''}`}>
+        <div key={screen}>{page}</div>
+        <Voice visible={screen === 'voice'} go={go} onRecordsChanged={recordsChanged} />
         {!['settings', 'customers', 'expenses', 'invoice', 'bill-detail'].includes(screen) && (
           <BottomNav screen={screen} go={go} />
         )}

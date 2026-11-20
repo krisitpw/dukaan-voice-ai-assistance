@@ -1,0 +1,5 @@
+Tool: built-in image_gen
+Production asset: public/images/dukaan-assistant.webp (512 x 512)
+
+Final generation prompt:
+Use case: stylized-concept. Asset type: production UI avatar portrait for Dukaan Dost AI shop assistant. Create one polished friendly 3D animated-film-style young Indian male grocery shop assistant, warm brown eyes, wavy dark brown side-parted hair, clean shaven, warm smile, wearing a black over-ear customer support headset with small boom mic and white collared shirt with dark green shop apron. Bust portrait, face directly forward, centered symmetrical composition, head and shoulders fill a square image, mint-green soft circular backdrop filling image with pale mint corners. Soft studio lighting, high quality detailed hair and fabric, kind approachable personality. Match a modern Indian grocery voice assistant aesthetic. No text, no UI, no watermark. This is a single avatar image, not an app screenshot.

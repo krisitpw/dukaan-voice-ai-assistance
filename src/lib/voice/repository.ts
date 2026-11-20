@@ -7,11 +7,15 @@ import { encryptCredential, decryptCredential } from '../provider-credentials'
 import { ApiError } from '../api-error'
 import type { requireAppUser } from '../app-auth'
 import type { VoiceSettings } from './catalog'
+import type { VoiceNavigation } from './navigation'
 export type VoiceUser = Awaited<ReturnType<typeof requireAppUser>>
 export const shopOf = (user: VoiceUser) =>
   String(typeof user.shop === 'object' ? user.shop!.id : user.shop)
 export type Draft = {
-  resource: 'bills' | 'expenses' | 'payments' | 'inventory-movements'
+  resource: 'bills' | 'expenses' | 'payments' | 'inventory-movements' | 'products' | 'customers'
+  operation?: 'create' | 'update' | 'replace_bill'
+  recordId?: string
+  sourceUpdatedAt?: string
   data: Record<string, unknown>
   missing: string[]
   revision: number
@@ -26,6 +30,8 @@ export type Conversation = {
   llmUsageId?: string
   usageId?: string
   processed?: Record<string, unknown>
+  navigation?: VoiceNavigation | 'bills'
+  pendingEdit?: { resource: 'bills' | 'products' | 'customers' | 'expenses' }
 }
 export type VoiceSession = {
   id: string
@@ -36,12 +42,14 @@ export type VoiceSession = {
   mode: 'test' | 'shop'
   status: string
   config: {
+    inputMode?: never
     engine?: 'sarvam' | 'agora'
     engineSettings?: any
     requestHash?: string
     settings: VoiceSettings
     appId?: string
     language?: 'hi' | 'hinglish' | 'en'
+    localToolFallback?: boolean
   }
   channel: string
   clientUid: string
@@ -52,8 +60,33 @@ export type VoiceSession = {
   createdAt: Date
   context: unknown
 }
+export type DictationSession = Omit<VoiceSession, 'config'> & {
+  config: { inputMode: 'dictation'; engine?: never }
+}
+export type ConversationSession = VoiceSession | DictationSession
 export const unpack = (value: unknown): any =>
   typeof value === 'string' ? JSON.parse(value) : value
+export async function findActiveVoiceSession(user: VoiceUser, store?: MySQLStore) {
+  const db = store?.getTransactionConnection() || getPool()
+  const [rows] = await db.query<any[]>(
+    "SELECT id FROM dukaan_voice_sessions WHERE shop=? AND userId=? AND expiresAt>UTC_TIMESTAMP(3) AND status IN ('starting','active','STARTING','RUNNING') ORDER BY createdAt DESC LIMIT 1",
+    [shopOf(user), user.id],
+  )
+  if (!rows[0]) return null
+  const row = await loadSession(user, rows[0].id, store, false, true)
+  if (
+    new Date(row.expiresAt).getTime() <= Date.now() ||
+    !['starting', 'active', 'STARTING', 'RUNNING'].includes(row.status)
+  )
+    return null
+  return {
+    sessionId: row.id,
+    engine: row.config.engine,
+    mode: row.mode,
+    status: row.status,
+    expiresAt: new Date(row.expiresAt).toISOString(),
+  }
+}
 export async function loadSession(
   user: VoiceUser,
   id: string,
@@ -61,6 +94,22 @@ export async function loadSession(
   lock = false,
   allowExpired = false,
 ): Promise<VoiceSession> {
+  const row = await loadConversationSession(user, id, store, lock, allowExpired)
+  if (row.config.inputMode === 'dictation')
+    throw new ApiError(
+      409,
+      'INPUT_MODE_MISMATCH',
+      'Dictation contexts cannot be used as live voice sessions.',
+    )
+  return row as VoiceSession
+}
+export async function loadConversationSession(
+  user: VoiceUser,
+  id: string,
+  store?: MySQLStore,
+  lock = false,
+  allowExpired = false,
+): Promise<ConversationSession> {
   const db = store?.getTransactionConnection() || getPool()
   const [rows] = await db.query<any[]>(
     `SELECT * FROM dukaan_voice_sessions WHERE id=? AND shop=? AND userId=? ${lock ? 'FOR UPDATE' : ''}`,
@@ -78,14 +127,14 @@ export async function loadSession(
     )
   return row
 }
-export function readConversation(row: VoiceSession): Conversation {
+export function readConversation(row: ConversationSession): Conversation {
   return row.context
     ? JSON.parse(decryptCredential('agora', `voice-context:${row.id}`, unpack(row.context)))
     : { history: [], revision: 0 }
 }
 export async function saveConversation(
   store: MySQLStore,
-  row: VoiceSession,
+  row: ConversationSession,
   context: Conversation,
 ) {
   const value = encryptCredential(
@@ -103,18 +152,21 @@ export async function saveConversation(
 export async function withConversation<T>(
   user: VoiceUser,
   id: string,
-  run: (store: MySQLStore, row: VoiceSession, context: Conversation) => Promise<T>,
+  run: (store: MySQLStore, row: ConversationSession, context: Conversation) => Promise<T>,
   base?: MySQLStore,
 ) {
   return (base || (await getStore())).withShopLock(shopOf(user), async (store) => {
-    const row = await loadSession(user, id, store, true)
-    if (!row.config.engine)
+    const row = await loadConversationSession(user, id, store, true)
+    if (!row.config.engine && row.config.inputMode !== 'dictation')
       throw new ApiError(
         409,
         'LEGACY_SESSION',
         'End the old combined session and start an independent engine.',
       )
-    if (!['active', 'starting', 'RUNNING', 'STARTING'].includes(row.status))
+    if (
+      !['active', 'starting', 'RUNNING', 'STARTING'].includes(row.status) &&
+      !(row.config.inputMode === 'dictation' && row.status === 'dictation')
+    )
       throw new ApiError(409, 'SESSION_CLOSED', 'Start a new voice conversation.')
     return run(store, row, readConversation(row))
   })
@@ -154,12 +206,85 @@ export async function confirmDraft(
         draft.missing = []
       }
       if (draft.missing.length) throw new ApiError(422, 'DRAFT_INCOMPLETE', draft.missing.join(' '))
-      const doc = await store.create({
-        collection: draft.resource,
-        data: draft.data,
-        user,
-        overrideAccess: false,
-      } as never)
+      if (draft.resource === 'bills' && draft.data.customerName && !draft.data.customer) {
+        const result = await store.find({
+          collection: 'customers',
+          limit: 20,
+          pagination: false,
+          depth: 0,
+          user,
+          overrideAccess: false,
+          where: { name: { equals: String(draft.data.customerName) } },
+        })
+        if (result.docs.length > 1)
+          throw new ApiError(
+            422,
+            'AMBIGUOUS_CUSTOMER',
+            'Choose the correct matching customer in the bill form, or clear the customer name to use a walk-in customer.',
+          )
+        if (result.docs.length === 1) draft.data.customer = result.docs[0].id
+      }
+      draft.data = applyDraftEdits(draft, {})
+      if (draft.operation === 'update' || draft.operation === 'replace_bill') {
+        if (!draft.recordId || !draft.sourceUpdatedAt)
+          throw new ApiError(
+            409,
+            'RECORD_VERSION_REQUIRED',
+            'Open the record again before saving edits.',
+          )
+        const current = await store.findByID({
+          collection: draft.resource,
+          id: draft.recordId,
+          user,
+          overrideAccess: false,
+          depth: 0,
+        })
+        if (Date.parse(current.updatedAt) !== Date.parse(draft.sourceUpdatedAt))
+          throw new ApiError(
+            409,
+            'RECORD_CHANGED',
+            'This record changed elsewhere. Your draft is preserved. Review the latest record before saving.',
+          )
+        if (draft.operation === 'replace_bill') {
+          const bill = current as unknown as Record<string, unknown>
+          const payments = await store.find({
+            collection: 'payments',
+            where: { bill: { equals: draft.recordId } },
+            user,
+            overrideAccess: false,
+            depth: 0,
+            limit: 1,
+          })
+          if (bill.paymentStatus !== 'due' || payments.totalDocs)
+            throw new ApiError(
+              409,
+              'PAYMENT_WORKFLOW',
+              'Only an unpaid bill without payment entries can be replaced.',
+            )
+          await store.update({
+            collection: 'bills',
+            id: draft.recordId,
+            data: { paymentStatus: 'cancelled' },
+            user,
+            overrideAccess: false,
+          })
+        }
+      }
+      const doc =
+        draft.operation === 'update'
+          ? await store.update({
+              collection: draft.resource,
+              id: draft.recordId!,
+              data: draft.data,
+              user,
+              overrideAccess: false,
+            } as never)
+          : await store.create({
+              collection: draft.resource,
+              data: draft.data,
+              user,
+              overrideAccess: false,
+            } as never)
       await cx.execute(
         'INSERT INTO dukaan_voice_actions (id,sessionId,revision,resource,recordId,createdAt) VALUES (?,?,?,?,?,UTC_TIMESTAMP(3))',
         [randomUUID(), row.id, revision, draft.resource, doc.id],
@@ -173,7 +298,12 @@ export async function confirmDraft(
           action: 'voice.confirm',
           resource: draft.resource,
           resourceId: doc.id,
-          metadata: { sessionId: row.id, revision },
+          metadata: {
+            sessionId: row.id,
+            revision,
+            operation: draft.operation || 'create',
+            sourceRecordId: draft.recordId,
+          },
         },
       })
       const messages: Record<string, string> = {
@@ -181,11 +311,18 @@ export async function confirmDraft(
         expenses: 'आपका खर्च सेव हो गया है।',
         payments: 'भुगतान दर्ज हो गया है।',
         'inventory-movements': 'स्टॉक अपडेट हो गया है।',
+        products: 'सामान की जानकारी सेव हो गई है।',
+        customers: 'ग्राहक की जानकारी सेव हो गई है।',
       }
       context.lastSaved = {
         resource: draft.resource,
         recordId: doc.id,
-        message: messages[draft.resource],
+        message:
+          draft.operation === 'replace_bill'
+            ? 'पुराना बिल रद्द करके संशोधित बिल नए नंबर से सेव कर दिया है।'
+            : draft.operation === 'update'
+              ? 'आपके बदलाव सेव हो गए हैं।'
+              : messages[draft.resource],
       }
       context.turnVersion = (context.turnVersion || 0) + 1
       context.draft = undefined
@@ -201,6 +338,12 @@ export async function confirmDraft(
         recordId: doc.id,
         replayed: false,
         message: context.lastSaved.message,
+        ...(draft.resource === 'bills'
+          ? {
+              total: Number((doc as unknown as Record<string, unknown>).total || 0),
+              customerName: String(draft.data.customerName || ''),
+            }
+          : {}),
       }
     },
     base,

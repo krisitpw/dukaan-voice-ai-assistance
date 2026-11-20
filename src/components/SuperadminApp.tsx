@@ -204,10 +204,19 @@ export default function SuperadminApp() {
   const [pages, setPages] = useState(1)
   const [modal, setModal] = useState<'plan' | 'integration' | 'subscription' | null>(null)
   const [editing, setEditing] = useState<Plan | PlatformIntegration | null>(null)
-  const [providerPreset, setProviderPreset] = useState<'agora' | 'sarvam' | undefined>()
+  const [providerPreset, setProviderPreset] = useState<'agora' | 'sarvam' | 'murf' | undefined>()
   const configureAgora = () => {
     setProviderPreset('agora')
     setEditing((rows as PlatformIntegration[]).find((row) => row.provider === 'agora') || null)
+    setModal('integration')
+  }
+  const configureMurf = () => {
+    setProviderPreset('murf')
+    setEditing(
+      (rows as PlatformIntegration[]).find(
+        (row) => row.provider === 'murf' && row.capability === 'tts',
+      ) || null,
+    )
     setModal('integration')
   }
   const [detail, setDetail] = useState<Shop | null>(null)
@@ -513,6 +522,7 @@ export default function SuperadminApp() {
               {['integrations', 'voice-engines'].includes(view) && (
                 <VoiceProviderSettings
                   onConfigureAgora={configureAgora}
+                  onConfigureMurf={configureMurf}
                   onConfigureSarvam={() => {
                     setProviderPreset('sarvam')
                     setEditing(

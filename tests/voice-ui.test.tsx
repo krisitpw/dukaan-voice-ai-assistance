@@ -2,6 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import VoiceAITest from '../src/components/voice/VoiceAITest'
+import AIAvatar from '../src/components/voice/AIAvatar'
+import LiveTranscript from '../src/components/voice/LiveTranscript'
+import VoiceBillPanel from '../src/components/voice/VoiceBillPanel'
+import { requireVoiceAllowance } from '../src/lib/voice/allowance'
+import { ApiError } from '../src/lib/api-error'
+import DraftReview from '../src/components/voice/DraftReview'
+import SessionRecoveryNotice from '../src/components/voice/SessionRecoveryNotice'
+import { BillEditor } from '../src/components/shop/InvoiceModules'
 import VoiceProviderSettings from '../src/components/voice/VoiceProviderSettings'
 import {
   defaultSarvamEngine,
@@ -16,8 +24,197 @@ test('independent voice testing starts read-only and requires actual shop authen
   assert.match(html, /Voice AI Test/)
   assert.match(html, /Test mode/)
   assert.match(html, /Sign in through the shop app/)
-  assert.match(html, /Sarvam AI uses only Sarvam/)
-  assert.match(html, /Agora uses its own managed/)
+  assert.match(html, /Sarvam and Agora use independent voice pipelines/)
+})
+test('shop voice mode keeps provider diagnostics out of the minimal assistant screen', () => {
+  const html = renderToStaticMarkup(<VoiceAITest embedded />)
+  assert.match(html, /Dukaan AI assistant avatar/)
+  assert.match(html, /नमस्ते! आज किसका बिल बनाना है/)
+  assert.match(html, /बिल बनाना/)
+  assert.doesNotMatch(html, /Agora ARES|Deepgram|Murf FALCON|Audio received/)
+  assert.doesNotMatch(html, /No default STT service is enabled/)
+  assert.doesNotMatch(
+    html,
+    /Conversation language|Tap the microphone|Pause microphone|Resume microphone|आवाज़ से बिल बनाएँ/,
+  )
+  assert.match(html, /Type a bill manually/)
+  assert.match(html, /Start voice assistant/)
+  assert.match(html, /dukaan-assistant.webp/)
+  assert.match(html, /आपकी बात/)
+  assert.match(html, /दुकान साथी का जवाब/)
+  assert.doesNotMatch(html, /Live Speech to Text|AI Response/)
+  assert.match(html, /Close conversation/)
+})
+test('an existing session offers reconnect and close instead of an unresolvable retry', () => {
+  const html = renderToStaticMarkup(
+    <SessionRecoveryNotice busy={false} onReconnect={() => {}} onClose={() => {}} />,
+  )
+  assert.match(html, /फिर जुड़ें/)
+  assert.match(html, /पिछली बातचीत बंद करें/)
+  assert.doesNotMatch(html, /Retry|\sdisabled=""/)
+  const busy = renderToStaticMarkup(
+    <SessionRecoveryNotice busy onReconnect={() => {}} onClose={() => {}} />,
+  )
+  assert.equal((busy.match(/disabled=""/g) || []).length, 2)
+})
+test('all shop draft types have review forms without changing existing billing controls', () => {
+  for (const resource of [
+    'customers',
+    'products',
+    'expenses',
+    'payments',
+    'inventory-movements',
+  ] as const) {
+    const html = renderToStaticMarkup(
+      <DraftReview
+        draft={{ resource, revision: 1, data: {}, missing: [], summary: '' }}
+        test={false}
+        onConfirm={async () => {}}
+      />,
+    )
+    assert.match(html, /Confirm and save/)
+    if (resource === 'customers') assert.match(html, /मोबाइल नंबर/)
+    if (resource === 'products') assert.match(html, /बिक्री की कीमत/)
+  }
+  const paidBill = renderToStaticMarkup(
+    <DraftReview
+      draft={{
+        resource: 'bills',
+        operation: 'update',
+        recordId: 'existing',
+        revision: 1,
+        data: { customerName: 'Ramesh', notes: '' },
+        missing: [],
+        summary: '',
+      }}
+      test={false}
+      onConfirm={async () => {}}
+    />,
+  )
+  assert.match(paidBill, /ग्राहक का नाम/)
+  assert.doesNotMatch(paidBill, /Remove item/)
+})
+test('compact shop transcript shows the latest speech without repeating command history', () => {
+  const paused = renderToStaticMarkup(
+    <LiveTranscript compact paused listening={false} items={[]} />,
+  )
+  assert.match(paused, /माइक बंद/)
+  assert.doesNotMatch(paused, /सुन रहा हूँ/)
+  const html = renderToStaticMarkup(
+    <LiveTranscript
+      compact
+      listening
+      localUid="shopper"
+      items={[
+        { uid: 'shopper', turn_id: 1, text: 'पुरानी बात', status: 1 },
+        { uid: 'shopper', turn_id: 2, text: 'दो किलो चीनी और एक किलो आटा', status: 0 },
+      ]}
+    />,
+  )
+  assert.match(html, /दो किलो चीनी और एक किलो आटा/)
+  assert.doesNotMatch(html, /पुरानी बात|Last recognized command|Tap the microphone/)
+})
+test('reference bill preview uses real draft totals and keeps edit and save controls', () => {
+  const html = renderToStaticMarkup(
+    <VoiceBillPanel
+      active
+      busy={false}
+      onCancel={() => {}}
+      onSave={async () => {}}
+      draft={{
+        resource: 'bills',
+        revision: 1,
+        summary: '',
+        missing: [],
+        data: {
+          customerName: 'रमेश',
+          discount: 10,
+          items: [
+            { name: 'चीनी', quantity: 2, unit: 'kg', unitPrice: 50 },
+            { name: 'आटा', quantity: 1, unit: 'kg', unitPrice: 40 },
+          ],
+        },
+      }}
+    />,
+  )
+  assert.match(html, /रमेश/)
+  assert.match(html, /₹140/)
+  assert.match(html, /₹130/)
+  assert.match(html, /Edit bill customer/)
+  assert.match(html, /Edit bill discount/)
+  assert.match(html, /आइटम जोड़ें/)
+  assert.match(html, /बिल सेव करें/)
+})
+test('voice allowance errors distinguish shop voice time from AI request limits', () => {
+  const plan = { name: 'Shop trial', voiceMinutes: 30, aiRequests: 100 }
+  const until = '2026-12-01T00:00:00Z'
+  const check = (voiceMinutes: number, aiRequests: number, resource: string) => {
+    assert.throws(
+      () => requireVoiceAllowance(plan, { voiceMinutes, aiRequests }, until, true),
+      (error) => {
+        assert(error instanceof ApiError)
+        assert.equal(error.code, 'USAGE_LIMIT')
+        assert.equal(error.status, 403)
+        assert.equal((error.details as { resource: string }).resource, resource)
+        assert.match(error.message, /Shop trial/)
+        return true
+      },
+    )
+  }
+  check(30, 0, 'voice_minutes')
+  check(0, 100, 'ai_requests')
+  check(31, 105, 'voice_minutes')
+  assert.equal(requireVoiceAllowance(plan, { voiceMinutes: 0, aiRequests: 0 }, until, true), 1800)
+  assert.equal(
+    requireVoiceAllowance(plan, { voiceMinutes: 0, aiRequests: 100 }, until, false),
+    1800,
+  )
+  assert.throws(
+    () => requireVoiceAllowance(plan, { voiceMinutes: 29.9, aiRequests: 0 }, until, true),
+    /starting a session requires 10 seconds/,
+  )
+  assert.equal(requireVoiceAllowance(plan, { voiceMinutes: 29.8, aiRequests: 0 }, until, true), 12)
+  assert.equal(
+    requireVoiceAllowance(plan, { voiceMinutes: 30 - 10 / 60, aiRequests: 0 }, until, true),
+    10,
+  )
+})
+test('shop voice avatar and transcript expose real listening and speaking states', () => {
+  const avatar = renderToStaticMarkup(<AIAvatar state="speaking" />)
+  assert.match(avatar, /ai-avatar-speaking/)
+  assert.match(avatar, /Speaking/)
+  const transcript = renderToStaticMarkup(
+    <LiveTranscript
+      localUid="shopper"
+      listening
+      items={[
+        { uid: 'shopper', turn_id: 1, text: 'दो किलो चीनी', status: 0 },
+        { uid: 'shopper', turn_id: 2, text: 'दो किलो चीनी और एक आटा', status: 1 },
+        { uid: 'agent', turn_id: 1, text: 'चीनी का बिल तैयार कर रहा हूँ।', status: 1 },
+      ]}
+    />,
+  )
+  assert.match(transcript, /दो किलो चीनी/)
+  assert.match(transcript, /दो किलो चीनी और एक आटा/)
+  assert.match(transcript, /चीनी का बिल तैयार कर रहा हूँ/)
+  assert.match(transcript, /Listening…/)
+  assert.match(transcript, /Last recognized command/)
+})
+test('voice billing reuses the existing bill editor and shows the computed draft total', () => {
+  const html = renderToStaticMarkup(
+    <BillEditor
+      initialCustomer="Ramesh"
+      initialItems={[
+        { name: 'Sugar', quantity: 2, unit: 'kg', unitPrice: 50 },
+        { name: 'Flour', quantity: 1, unit: 'kg', unitPrice: 40 },
+      ]}
+      onVoiceSubmit={async () => {}}
+    />,
+  )
+  assert.match(html, /Sugar/)
+  assert.match(html, /Flour/)
+  assert.match(html, /Grand total/)
+  assert.match(html, /₹140/)
 })
 test('admin separates engine settings, comparison, logs and performance', () => {
   const html = renderToStaticMarkup(<VoiceProviderSettings />)
@@ -31,7 +228,7 @@ test('admin separates engine settings, comparison, logs and performance', () => 
     'Usage and performance',
   ])
     assert(html.includes(label))
-  assert.match(html, /No Agora transport or keys/)
+  assert.match(html, /Sarvam-only pipeline/)
 })
 test('strict engine configurations cannot accept copied provider credentials or crossed provider stages', () => {
   for (const schema of [sarvamEngineSchema, agoraEngineSchema])
@@ -47,8 +244,60 @@ test('strict engine configurations cannot accept copied provider credentials or 
   assert.equal(sarvam.llmProvider, 'sarvam')
   assert.equal(sarvam.ttsProvider, 'sarvam')
   assert.equal(sarvam.transport, 'browser')
-  assert.equal(agora.asrProvider, 'deepgram')
+  assert.equal(agora.asrProvider, 'ares')
   assert.equal(agora.llmProvider, 'openai')
-  assert.equal(agora.ttsProvider, 'openai')
+  assert.equal(agora.ttsProvider, 'murf')
   assert.equal(agora.transport, 'agora')
+  const murfAgora = agoraEngineSchema.parse({
+    ...defaultAgoraEngine,
+    ttsProvider: 'murf',
+    ttsModel: 'FALCON',
+  })
+  assert.equal(murfAgora.ttsProvider, 'murf')
+  assert.equal(murfAgora.ttsModel, 'FALCON')
+  assert.equal(murfAgora.asrProvider, 'ares')
+  assert.throws(() => agoraEngineSchema.parse({ ...murfAgora, ttsModel: 'tts-1' }))
+  assert.throws(() => agoraEngineSchema.parse({ ...murfAgora, asrProvider: 'deepgram' }))
+  assert.throws(() => agoraEngineSchema.parse({ ...murfAgora, ttsProvider: 'openai' }))
+})
+
+test('dictation reuses the minimal avatar and bill panel with a genuine text field and no recording control', () => {
+  const live = renderToStaticMarkup(<VoiceAITest embedded />)
+  assert.match(live, /Live AI Voice/)
+  assert.match(live, /Voice Dictation/)
+  const html = renderToStaticMarkup(<VoiceAITest embedded initialInputMode="dictation" />)
+  assert.match(html, /Dukaan AI assistant avatar/)
+  assert.match(html, /aria-label="Create bill"/)
+  assert.match(html, /<textarea[^>]*id="dictation-command"/)
+  assert.match(html, /maxLength="2000"/)
+  assert.match(html, /official Wispr Flow keyboard, bubble or desktop shortcut/)
+  assert.match(html, /Process command/)
+  assert.match(html, />Clear</)
+  assert.match(html, /Submitted text/)
+  assert.doesNotMatch(
+    html,
+    /Start voice assistant|voice-microphone|transcript-wave|सुन रहा हूँ|Wispr is recording|Wispr is transcribing/,
+  )
+  assert.equal((html.match(/aria-label="Create bill"/g) || []).length, 1)
+  assert.match(html, /Review the draft and press Save to confirm/)
+})
+
+test('an empty live bill explains what to say instead of showing the raw schema error', () => {
+  const html = renderToStaticMarkup(
+    <VoiceBillPanel
+      draft={{
+        resource: 'bills',
+        revision: 1,
+        data: { items: [] },
+        missing: ['items: Too small: expected array to have >=1 items'],
+        summary: '',
+      }}
+      active
+      busy={false}
+      onCancel={() => {}}
+      onSave={async () => {}}
+    />,
+  )
+  assert.match(html, /कम से कम एक सामान और उसकी मात्रा बताइए/)
+  assert.doesNotMatch(html, /Too small|expected array/)
 })

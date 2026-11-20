@@ -8,6 +8,7 @@ const aliases: Record<string, string> = {
   chawal: 'rice',
   चावल: 'rice',
   atta: 'flour',
+  aata: 'flour',
   आटा: 'flour',
   doodh: 'milk',
   dudh: 'milk',

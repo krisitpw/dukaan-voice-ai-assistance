@@ -22,6 +22,9 @@
     "test:integrations": "node --conditions=react-server --import tsx --test tests/integrations.test.ts",
     "test:shop-ui": "node --import tsx --test tests/shop-ui.test.tsx",
     "test:voice": "node --conditions=react-server --import tsx --test tests/voice.test.ts",
+    "test:voice-actions": "node --conditions=react-server --import tsx --test tests/voice-actions.test.ts",
+    "test:voice-recovery": "node --conditions=react-server --import tsx --test tests/voice-recovery.test.ts",
+    "test:voice-transcripts": "node --experimental-test-module-mocks --import tsx --test tests/voice-transcripts.test.tsx",
     "test:voice-ui": "node --import tsx --test tests/voice-ui.test.tsx"
   },
   "dependencies": {
@@ -46,7 +49,7 @@
     "html-react-parser": "^5.2.10",
     "monaco-editor": "0.55.1",
     "mysql2": "^3.24.6",
-    "next": "16.4.2",
+    "next": "16.4.6",
     "payload": "4.0.0-beta.7",
     "pdf-lib": "^1.17.1",
     "react": "19.3.1",

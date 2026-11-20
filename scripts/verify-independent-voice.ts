@@ -193,9 +193,9 @@ try {
     ok(
       native.data.engine === 'agora' &&
         native.data.token &&
-        native.data.settings.asrProvider === 'deepgram' &&
+        native.data.settings.asrProvider === 'ares' &&
         native.data.settings.llmProvider === 'openai' &&
-        native.data.settings.ttsProvider === 'openai',
+        native.data.settings.ttsProvider === 'murf',
       'Agora accepts only its managed independent stages',
     )
     ok(

@@ -32,15 +32,14 @@ export const v4Voices = [
 export const voiceSettingsSchema = z
   .object({
     transport: z.enum(['agora', 'browser']).default('agora'),
-    asrProvider: z.enum(['sarvam', 'deepgram', 'openai']).default('sarvam'),
+    asrProvider: z.enum(['sarvam', 'deepgram', 'openai', 'ares']).default('sarvam'),
     asrModel: z.string().max(100).default('saaras:v4'),
     language: z.enum(['hi-IN', 'en-IN', 'unknown']).default('hi-IN'),
     llmProvider: z.enum(['default', 'openai', 'gemini', 'anthropic', 'sarvam']).default('default'),
     llmModel: z.string().max(100).default(''),
-    ttsProvider: z.enum(['sarvam', 'openai', 'google']).default('sarvam'),
+    ttsProvider: z.enum(['sarvam', 'openai', 'google', 'murf']).default('sarvam'),
     ttsModel: z.string().max(100).default('bulbul:v3'),
     nativeVoice: z.enum(nativeVoices).default('anushka'),
-    agoraVoice: z.enum(['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer']).default('alloy'),
     standaloneModel: z.enum(['bulbul:v3', 'bulbul:v4-flash']).default('bulbul:v3'),
     standaloneVoice: z.string().max(100).default('shubh'),
     interruption: z.boolean().default(true),
@@ -97,11 +96,10 @@ export const startSessionSchema = z
     transport: z.enum(['agora', 'browser']).optional(),
     engine: z.enum(['sarvam', 'agora']).optional(),
     testSentence: z.string().max(300).optional(),
-    agoraVoice: z.enum(['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer']).optional(),
     mode: z.enum(['test', 'shop']).default('test'),
     language: z.enum(['hi', 'hinglish', 'en']).default('hi'),
     nativeVoice: z.enum(nativeVoices).optional(),
-    asrProvider: z.enum(['sarvam', 'deepgram', 'openai']).optional(),
+    asrProvider: z.enum(['sarvam', 'ares']).optional(),
     asrModel: z.string().max(100).optional(),
     standaloneModel: z.enum(['bulbul:v3', 'bulbul:v4-flash']).optional(),
     standaloneVoice: z.string().max(100).optional(),
@@ -113,7 +111,22 @@ export const startSessionSchema = z
   })
 export const sessionIdSchema = z.object({ sessionId: z.uuid() }).strict()
 export function isExplicitConfirmation(text: string) {
-  return /^(?:हाँ|हां|जी हाँ|जी हां|हाँ सेव कर दो|हां सेव कर दो|हां बिल सेव कर दो|haan|han|ji haan|yes|yes save it|confirm|save it|हाँ कर दो)[.!।]?$/iu.test(
-    text.trim(),
+  const normalized = text
+    .normalize('NFKC')
+    .trim()
+    .replace(/[.!।]+$/g, '')
+  // Common Hinglish spelling, still anchored to an explicit save request.
+  // Negation and unrelated instructions must never become a confirmation.
+  if (
+    /^(?:(?:yes|haan|han|bilkul)[, ]+)?(?:bill|draft|changes)(?: ko)? (?:save|confirm) (?:kro|karo|kar do)$/iu.test(
+      normalized,
+    )
+  )
+    return true
+  const saveAction =
+    /^(?:(?:हाँ|हां|haan|yes)[, ]+)?(?:(?:बिल|खर्च|ग्राहक|सामान|भुगतान|ड्राफ्ट|बदलाव)\s+)?(?:सेव|सहेज|अपडेट)\s+(?:करो|कर दो|कर दीजिए)$|^(?:save|confirm)(?: the)? (?:bill|expense|customer|product|payment|draft|changes)$|^(?:bill|expense|customer|product|payment|draft|changes) (?:save|confirm|update)(?: kar(?:o| do))?$/iu
+  if (saveAction.test(normalized)) return true
+  return /^(?:हाँ|हां|जी हाँ|जी हां|हाँ सेव कर दो|हां सेव कर दो|हाँ[, ]+(?:बिल )?(?:सेव|बना) कर दो|हां[, ]+(?:बिल )?(?:सेव|बना) कर दो|हाँ[, ]+बिल (?:बना|सेव) दो|हां[, ]+बिल (?:बना|सेव) दो|हां बिल सेव कर दो|बिल सेव कर दो|अब सेव कर दो|haan|han|ji haan|yes|yes[, ]+save(?: the)? bill|yes save it|confirm|confirm bill|save it|save bill|हाँ कर दो)[.!।]?$/iu.test(
+    text.normalize('NFKC').trim().replace(/[?]+$/g, ''),
   )
 }

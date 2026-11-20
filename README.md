@@ -218,7 +218,7 @@ flowchart LR
 
 Microphone input still needs a speech-recognition provider. A speech-recognition key alone does not configure an LLM. Provider-backed TTS is optional; the app can use browser speech synthesis when no TTS service is configured. Playback also depends on browser permissions, installed voices and the device preference.
 
-Recording stops after a speech pause, a no-speech timeout or the 45-second maximum, and can also be stopped manually. Hindi uses Deepgram `hi`, Hinglish uses `multi`, and English retains `en-IN`. Missing or ambiguous financial values stay open for review. Intent interpretation does not save business records.
+Recording stops after a speech pause, a no-speech timeout or the 45-second maximum, and can also be stopped manually. This separate recorded-turn flow uses the explicitly configured standalone STT provider; Agora voice sessions use Agora-managed ARES and do not use Deepgram. Missing or ambiguous financial values stay open for review. Intent interpretation does not save business records.
 
 ## Independent voice engines
 
@@ -233,9 +233,10 @@ manual and browser voice workflows.
 - Contextual business drafts and explicit, transaction-backed idempotent confirmation.
 - Test mode that cannot create bills, payments, expenses or stock movements.
 
-**Independent engines:** Sarvam now runs its own Saaras → Sarvam LLM → Bulbul
-pipeline. Agora runs its own managed Deepgram → OpenAI → OpenAI TTS pipeline.
-No Sarvam credentials or provider endpoints are sent to Agora. The engine
+**Independent engines:** Sarvam runs its own Saaras → Sarvam LLM → Bulbul
+pipeline. The required Agora setup uses Agora-managed ARES for Hindi recognition,
+Agora-managed OpenAI for understanding, and Murf Falcon for Hindi speech. It has
+no Deepgram credential or activation dependency. No Sarvam credentials or provider endpoints are sent to Agora. The engine
 selector stops an active session before switching; both engines share the same
 validated drafts, shop services and explicit confirmation logic.
 
@@ -254,7 +255,9 @@ The names below are the **model defaults implemented in this repository**, not a
 
 | Provider | Implemented services | Server environment variable | Repository model defaults |
 | --- | --- | --- | --- |
-| Deepgram | Speech to text | `DEEPGRAM_API_KEY` | `nova-3` |
+| Deepgram (optional standalone feature only) | Speech to text | Optional `DEEPGRAM_API_KEY` | `nova-3` |
+| Agora ARES | Managed Hindi speech recognition | No separate key; uses Agora | Built-in |
+| Murf AI | Hindi text to speech | Encrypted Superadmin integration | `FALCON` |
 | OpenAI | Speech to text, understanding, text to speech | `APP_OPENAI_API_KEY` | `whisper-1`, `gpt-4o-mini`, `gpt-4o-mini-tts` |
 | Sarvam AI | Speech to text, understanding, text to speech | `SARVAM_API_KEY` | `saaras:v4`, `sarvam-105b-conversations`, `bulbul:v3` |
 | Google Gemini | Understanding | `APP_GEMINI_API_KEY` | `gemini-2.0-flash` |

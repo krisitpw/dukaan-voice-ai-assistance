@@ -1,6 +1,13 @@
 import type { PlatformIntegration } from '@/payload-types'
-export type ProviderIntegration = Omit<PlatformIntegration, 'lastStatus'> & {
+export type ProviderIntegration = Omit<PlatformIntegration, 'lastStatus' | 'provider'> & {
+  provider: PlatformIntegration['provider'] | 'murf'
   lastStatus?: 'connected' | 'error' | 'untested' | 'credentials_verified' | null
+  voiceId?: string | null
+  locale?: string | null
+  baseUrl?: string | null
+  rate?: number | null
+  pitch?: number | null
+  sampleRate?: number | null
 }
 export const providerNames = [
   'sarvam',
@@ -9,6 +16,7 @@ export const providerNames = [
   'gemini',
   'anthropic',
   'google',
+  'murf',
   'agora',
 ] as const
 export type AIProvider = (typeof providerNames)[number]
@@ -59,6 +67,12 @@ export const providerCatalog: Record<
     fields: [{ name: 'GOOGLE_TTS_API_KEY', label: 'API key' }],
     defaults: {},
   },
+  murf: {
+    label: 'Murf AI',
+    capabilities: ['tts'],
+    fields: [{ name: 'MURF_API_KEY', label: 'API key' }],
+    defaults: { tts: 'FALCON' },
+  },
   agora: {
     label: 'Agora',
     capabilities: ['transport'],
@@ -104,6 +118,7 @@ export function modelIssue(provider: string, capability: string, model: string):
       stt: /^(whisper-[a-z0-9.-]+|gpt-[a-z0-9.-]+transcribe)$/i,
       tts: /^(tts-[a-z0-9.-]+|gpt-[a-z0-9.-]+tts)$/i,
     },
+    murf: { tts: /^falcon$/i },
     gemini: { llm: /^gemini-[a-z0-9.-]+$/i },
     anthropic: { llm: /^claude-[a-z0-9.-]+$/i },
   }

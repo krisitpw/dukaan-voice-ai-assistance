@@ -3,9 +3,20 @@
 React + Next.js + Payload + Tailwind CSS project running inside Figma Make.
 
 This file is supplied as project instructions at the start of each task. Do not
-reread it before opening source. Always load the `payload-framework` skill.
-Load `nextjs-docs` when the task involves routing, pages,
-components, caching, images, or metadata, not for schema-only, data-only, or style-only changes.
+reread it before opening source.
+
+## Mandatory Skill Policy
+
+1. If `payload-framework` is installed, load and follow it before Payload CMS changes.
+2. If `nextjs-docs` is installed, load and follow it before Next.js routing or component changes.
+3. If a required skill is unavailable, search installed project documentation, official framework documentation, installed package TypeScript definitions and existing project implementation patterns.
+4. Do not invent skill instructions or claim unavailable skills were loaded.
+5. Record which fallback sources were used.
+6. If an implementation cannot be safely completed using available documentation, stop only that affected task and explain the exact technical blocker.
+7. Do not block unrelated changes that do not depend on the missing framework skill.
+
+This fallback is explicitly authorized for this repository.
+
 Load `payload-content` before changing data.
 
 For frontend work, keep a **Verify production delivery** todo pending until all

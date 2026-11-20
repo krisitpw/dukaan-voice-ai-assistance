@@ -52,6 +52,7 @@ export default function VoiceModule({
     [transcript, setTranscript] = useState(''),
     [intent, setIntent] = useState<VoiceIntent | null>(null),
     [error, setError] = useState(''),
+    [notice, setNotice] = useState(''),
     [seconds, setSeconds] = useState(0),
     [services, setServices] = useState<Record<string, Service> | null>(null),
     [reply, setReply] = useState(''),
@@ -110,6 +111,7 @@ export default function VoiceModule({
   }
   async function speak(message: string) {
     if (localStorage.getItem('dukaan-spoken-replies') === 'false') return
+    setNotice('')
     try {
       if (services?.tts?.ready) {
         const response = await timed('/app-api/ai/speak', {
@@ -117,6 +119,16 @@ export default function VoiceModule({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: message, language: playbackLanguage }),
         })
+        const fallback = response.headers.get('X-Dukaan-Voice-Fallback')
+        if (fallback && alive.current) {
+          const provider = fallback.split('->')[1]
+          const labels: Record<string, string> = {
+            sarvam: 'Sarvam AI',
+            openai: 'OpenAI',
+            google: 'Google Text-to-Speech',
+          }
+          setNotice(`Murf was unavailable, so this reply used the configured ${labels[provider] || 'fallback'} voice.`)
+        }
         const url = URL.createObjectURL(await response.blob()),
           audio = new Audio(url)
         playing.current = audio
@@ -493,6 +505,7 @@ export default function VoiceModule({
             />
           )}
           <ErrorBox error={error} />
+          {notice && <p role="status" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">{notice}</p>}
           {!transcript && state === 'idle' && (
             <div className="try-card !mt-0 !max-w-none">
               <small>TRY SAYING</small>

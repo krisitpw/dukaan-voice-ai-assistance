@@ -1,17 +1,20 @@
 import 'server-only'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { getPool } from '../mysql/database'
-import { getStore } from '../mysql/store'
+import { getStore, type MySQLStore } from '../mysql/store'
 import { ApiError } from '../api-error'
 import { requireEnabledProvider } from '../provider-manager'
 import { requireFeature, usageSummary } from '../subscriptions'
+import { requireVoiceAllowance } from './allowance'
 import { credentialStatus } from '../provider-credentials'
+import type { MurfIntegration } from '../murf'
 import { getEngineSettings } from './engine-settings'
 import { sarvamSnapshot, agoraSnapshot, comparisonSentences } from './engines'
 import { voiceSettingsSchema, startSessionSchema } from './catalog'
 import {
   agoraClient,
   agoraCall,
+  reportAgoraStartupFailure,
   isEndedAgoraSession,
   agentDependencies,
   buildAgent,
@@ -22,14 +25,17 @@ import {
 } from './agora'
 import {
   loadSession,
+  findActiveVoiceSession,
   readConversation,
   saveConversation,
   shopOf,
   type VoiceUser,
   type VoiceSession,
 } from './repository'
+import { resolveToolOrigin, verifyPublicToolOrigin } from './tool-origin'
 export async function startVoiceSession(user: VoiceUser, input: unknown) {
   const submitted = startSessionSchema.parse(input)
+  const diagnostics = { requestId: submitted.requestId }
   const requestHash = createHash('sha256').update(JSON.stringify(submitted)).digest('hex')
   const engine = submitted.engine || (submitted.transport === 'agora' ? 'agora' : 'sarvam')
   const transport = engine === 'agora' ? 'agora' : 'browser'
@@ -39,9 +45,11 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
       'ENGINE_MISMATCH',
       'The transport does not belong to the selected engine.',
     )
+  const toolOrigin = engine === 'agora' && submitted.mode === 'shop' ? resolveToolOrigin() : null
+  if (toolOrigin?.mode === 'remote') await verifyPublicToolOrigin(toolOrigin.origin)
   if (
     submitted.asrProvider &&
-    submitted.asrProvider !== (engine === 'sarvam' ? 'sarvam' : 'deepgram')
+    !(engine === 'sarvam' ? submitted.asrProvider === 'sarvam' : submitted.asrProvider === 'ares')
   )
     throw new ApiError(
       422,
@@ -55,9 +63,6 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
   )
     throw new ApiError(422, 'INVALID_SAMPLE', 'Choose a listed comparison sentence in test mode.')
   const engineSettings = await getEngineSettings(engine)
-  if (engine === 'agora' && submitted.agoraVoice) engineSettings.voice = submitted.agoraVoice
-  if (engine === 'sarvam' && submitted.agoraVoice)
-    throw new ApiError(422, 'ENGINE_MISMATCH', 'An Agora voice cannot be used in Sarvam.')
   if (engine === 'sarvam') {
     const { sarvamEngineSchema } = await import('./engines')
     Object.assign(
@@ -89,6 +94,7 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
     shop = shopOf(user),
     id = randomUUID(),
     channel = 'dukaan_' + id.replaceAll('-', '')
+  let agoraMurfSettings: MurfIntegration | undefined
   if (engine === 'sarvam') {
     for (const capability of ['stt', 'llm', 'tts'] as const)
       await requireEnabledProvider('sarvam', capability)
@@ -113,14 +119,14 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
         'TRANSPORT_DISABLED',
         'Enable Agora transport in the existing Superadmin provider settings before testing.',
       )
-    await agentDependencies(settings)
-    if (body.mode === 'shop' && !/^https:\/\//.test(process.env.NEXT_PUBLIC_SITE_URL || ''))
-      throw new ApiError(
-        503,
-        'PUBLIC_CALLBACK_REQUIRED',
-        'Agora shop tools need this app on a publicly reachable HTTPS origin. Use test mode or the browser fallback locally.',
-      )
+    try {
+      agoraMurfSettings = await agentDependencies(settings, diagnostics)
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      throw reportAgoraStartupFailure(error, { ...diagnostics, stage: 'provider_configuration' })
+    }
   }
+  const localToolFallback = toolOrigin?.mode === 'local'
   await getPool().execute(
     'UPDATE dukaan_voice_sessions SET context=NULL,toolHash=NULL WHERE expiresAt<UTC_TIMESTAMP(3) AND (context IS NOT NULL OR toolHash IS NOT NULL)',
   )
@@ -133,25 +139,20 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
       [shop, user.id, body.requestId],
     )
     if (previous[0]) return loadSession(user, previous[0].id, store, false, true)
-    const [active] = await cx.query<any[]>(
-      "SELECT id FROM dukaan_voice_sessions WHERE shop=? AND userId=? AND expiresAt>UTC_TIMESTAMP(3) AND status IN ('starting','active','STARTING','RUNNING')",
-      [shop, user.id],
-    )
-    if (active.length)
+    const active = await findActiveVoiceSession(user, store)
+    if (active)
       throw new ApiError(
         409,
         'SESSION_ACTIVE',
         'End your existing voice session before starting another one.',
+        active,
       )
     const { subscription, plan } = await requireFeature(shop, undefined, store),
       usage = await usageSummary(shop, subscription!.startsAt, store)
     const seconds = Math.min(
       settings.maxSessionSeconds,
-      Math.floor((plan!.voiceMinutes - usage.voiceMinutes) * 60),
+      requireVoiceAllowance(plan!, usage, subscription!.endsAt, body.transport === 'agora'),
     )
-    if (seconds < 10) throw new ApiError(403, 'USAGE_LIMIT', 'No included voice time remains.')
-    if (body.transport === 'agora' && usage.aiRequests >= plan!.aiRequests)
-      throw new ApiError(403, 'USAGE_LIMIT', 'Your included AI requests have been used.')
     const duration = body.transport === 'agora' ? seconds : settings.maxSessionSeconds
     await cx.execute(
       'INSERT INTO dukaan_voice_sessions (id,shop,userId,requestId,transport,mode,status,config,channel,clientUid,agentUid,expiresAt,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,DATE_ADD(UTC_TIMESTAMP(3), INTERVAL ? SECOND),UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))',
@@ -163,7 +164,14 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
         body.transport,
         body.mode,
         body.transport === 'agora' ? 'starting' : 'active',
-        JSON.stringify({ engine, engineSettings, requestHash, settings, language: body.language }),
+        JSON.stringify({
+          engine,
+          engineSettings,
+          requestHash,
+          settings,
+          language: body.language,
+          ...(localToolFallback ? { localToolFallback: true } : {}),
+        }),
         channel,
         'u_' + id.replaceAll('-', '').slice(0, 18),
         'a_' + id.replaceAll('-', '').slice(0, 18),
@@ -221,9 +229,11 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
   }
   if (body.transport === 'browser') return sessionClient(user, row)
   let remoteId: string | undefined
+  let startupStage = 'credential_validation'
   try {
     const connection = await agoraClient(),
       { client, appId, certificate } = connection
+    startupStage = 'rtc_agent_token_generation'
     const token = rtcAgentToken(appId, certificate, row.channel, row.agentUid)
     const transport = {
       type: 'rtc' as const,
@@ -245,24 +255,41 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
     }
     let remote
     if (body.mode === 'test') {
-      const saved = await savedTestAgent(settings, body.language, body.testSentence)
-      remote = await agoraCall(() =>
-        client.v3.sessions.start({ ...common, agent_id: saved.agentId }, requestOptions),
+      startupStage = 'agent_creation'
+      const saved = await savedTestAgent(settings, body.language, body.testSentence, diagnostics)
+      startupStage = 'session_start'
+      remote = await agoraCall(
+        () => client.v3.sessions.start({ ...common, agent_id: saved.agentId }, requestOptions),
+        { ...diagnostics, stage: startupStage },
       )
     } else {
-      const secret = randomBytes(32).toString('base64url'),
-        hash = createHash('sha256').update(secret).digest('hex')
-      await getPool().execute('UPDATE dukaan_voice_sessions SET toolHash=? WHERE id=?', [
-        hash,
-        row.id,
-      ])
-      const agent = buildAgent(settings, body.language, false, {
-        url: `${process.env.NEXT_PUBLIC_SITE_URL}/app-api/voice/tools/${row.id}`,
-        token: secret,
-      })
+      const secret = localToolFallback ? null : randomBytes(32).toString('base64url')
+      if (secret) {
+        const hash = createHash('sha256').update(secret).digest('hex')
+        await getPool().execute('UPDATE dukaan_voice_sessions SET toolHash=? WHERE id=?', [
+          hash,
+          row.id,
+        ])
+      }
+      const agent = buildAgent(
+        settings,
+        body.language,
+        false,
+        localToolFallback
+          ? undefined
+          : {
+              url: `${toolOrigin?.mode === 'remote' ? toolOrigin.origin : ''}/app-api/voice/tools/${row.id}`,
+              token: secret!,
+            },
+        undefined,
+        agoraMurfSettings,
+        localToolFallback,
+      )
       // Ephemeral configuration binds the tool capability to this shop/user/session.
-      remote = await agoraCall(() =>
-        client.v3.sessions.startEphemeral({ ...common, agent }, requestOptions),
+      startupStage = 'session_start'
+      remote = await agoraCall(
+        () => client.v3.sessions.startEphemeral({ ...common, agent }, requestOptions),
+        { ...diagnostics, stage: startupStage },
       )
     }
     remoteId = remote.agent_session_id
@@ -285,6 +312,10 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
     row.config.appId = appId
     return sessionClient(user, row)
   } catch (error) {
+    const startupError =
+      error instanceof ApiError || !error
+        ? error
+        : reportAgoraStartupFailure(error, { ...diagnostics, stage: startupStage })
     if (remoteId) {
       try {
         const { client } = await agoraClient()
@@ -316,7 +347,50 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
         data: { units: 0, success: false, errorCode: 'AGORA_START_FAILED' },
         overrideAccess: true,
       })
-    throw error
+    throw startupError
+  }
+}
+export async function resumeVoiceSession(
+  user: VoiceUser,
+  id: string,
+  mode: 'shop' | 'test',
+  store?: MySQLStore,
+) {
+  const row = await loadSession(user, id, store)
+  if (!['active', 'RUNNING'].includes(row.status))
+    throw new ApiError(
+      409,
+      'SESSION_NOT_READY',
+      'The previous session is not ready to reconnect. Close it before starting another.',
+    )
+  if (row.mode !== mode)
+    throw new ApiError(
+      409,
+      'SESSION_MODE_MISMATCH',
+      'The previous conversation uses a different mode. Close it before starting another.',
+    )
+  await requireFeature(shopOf(user), undefined, store)
+  if (row.transport === 'agora') {
+    const current = await voiceSessionStatus(user, id)
+    if (current.status === 'stopped' || current.expired)
+      throw new ApiError(
+        409,
+        'SESSION_CLOSED',
+        'The previous voice session ended. Close it and start a new conversation.',
+      )
+  }
+  const context = readConversation(row)
+  return {
+    ...(await sessionClient(user, row)),
+    draft: context.draft || null,
+    language: row.config.language || user.language || 'hi',
+    lastResponse:
+      [...context.history]
+        .reverse()
+        .find(
+          (message) =>
+            message.role === 'assistant' && !message.content.startsWith('Backend confirmed'),
+        )?.content || null,
   }
 }
 export async function sessionClient(user: VoiceUser, row: VoiceSession) {
@@ -355,6 +429,7 @@ export async function sessionClient(user: VoiceUser, row: VoiceSession) {
     channel: row.channel,
     uid: row.clientUid,
     agentUid: row.agentUid,
+    localToolFallback: row.config.localToolFallback === true,
     token: rtcClientToken(appId, certificate, row.channel, row.clientUid),
     tokenExpiresAt: Date.now() + 900000,
     expiresAt: new Date(row.expiresAt).toISOString(),
@@ -366,9 +441,17 @@ export async function stopVoiceSession(
   id: string,
   remoteAlreadyEnded = false,
   remoteFailed = false,
+  preserveDraft = false,
 ) {
   const row = await loadSession(user, id, undefined, false, true)
-  if (row.status === 'stopped') return { ok: true, status: 'stopped' }
+  if (row.status === 'stopped') {
+    if (!preserveDraft && row.context)
+      await getPool().execute(
+        'UPDATE dukaan_voice_sessions SET context=NULL,updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND shop=? AND userId=?',
+        [id, row.shop, row.userId],
+      )
+    return { ok: true, status: 'stopped' }
+  }
   if (row.remoteId && !remoteAlreadyEnded) {
     const { client, appId } = await agoraClient()
     if (row.config.appId && row.config.appId !== appId)
@@ -429,10 +512,11 @@ export async function stopVoiceSession(
         data: { success: false, units: 0, errorCode: 'AGORA_AGENT_FAILED' },
         overrideAccess: true,
       })
+    if (preserveDraft && context.draft) await saveConversation(store, locked, context)
     await store
       .getTransactionConnection()
       .execute(
-        "UPDATE dukaan_voice_sessions SET status='stopped',context=NULL,toolHash=NULL,updatedAt=UTC_TIMESTAMP(3) WHERE id=?",
+        `UPDATE dukaan_voice_sessions SET status='stopped',context=${preserveDraft && context.draft ? 'context' : 'NULL'},toolHash=NULL,updatedAt=UTC_TIMESTAMP(3) WHERE id=?`,
         [id],
       )
   })
@@ -453,9 +537,8 @@ export async function voiceSessionStatus(user: VoiceUser, id: string) {
         ? 'Agora could not join its RTC channel. Check the Agora RTC project configuration, active certificate and network access. Sarvam is independent of this error.'
         : 'The Agora managed agent failed. Check its project permissions, managed model access and account quota.'
     if (['STOPPED', 'FAILED'].includes(remote.status)) {
-      await stopVoiceSession(user, id, true, remote.status === 'FAILED')
+      await stopVoiceSession(user, id, true, remote.status === 'FAILED', true)
       row.status = 'stopped'
-      row.context = null
     }
   }
   const context = readConversation(row)
@@ -471,6 +554,14 @@ export async function voiceSessionStatus(user: VoiceUser, id: string) {
     expiresAt: new Date(row.expiresAt).toISOString(),
     draft: context.draft || null,
     expired: new Date(row.expiresAt).getTime() < Date.now(),
+    navigation: context.navigation || null,
+    lastResponse:
+      [...context.history]
+        .reverse()
+        .find(
+          (message) =>
+            message.role === 'assistant' && !message.content.startsWith('Backend confirmed'),
+        )?.content || null,
     agentJoined: null,
     notice:
       'Remote session status alone does not prove RTC presence or audio. Client observations report those separately.',
@@ -496,7 +587,7 @@ export async function refreshVoiceToken(user: VoiceUser, id: string) {
       if (!isEndedAgoraSession(error)) throw error
       const remote = await client.v3.sessions.get({ agentSessionId: row.remoteId! }, requestOptions)
       if (['FAILED', 'STOPPED'].includes(remote.status)) {
-        await stopVoiceSession(user, id, true, remote.status === 'FAILED')
+        await stopVoiceSession(user, id, true, remote.status === 'FAILED', true)
         throw new ApiError(
           409,
           'SESSION_CLOSED',

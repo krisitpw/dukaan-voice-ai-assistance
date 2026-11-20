@@ -1,0 +1,243 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { AgoraVoiceAI, AgoraVoiceAIEvents, TranscriptHelperMode } from 'agora-agent-client-toolkit'
+import {
+  normalizeTranscripts,
+  conversationPanels,
+  type Transcript,
+} from '../src/lib/voice/transcripts'
+import LiveTranscript from '../src/components/voice/LiveTranscript'
+import AIResponse from '../src/components/voice/AIResponse'
+import type { RTCSession } from '../src/components/voice/rtc-client'
+
+test('real Agora toolkit wire messages populate the shop speech and reply panels', async () => {
+  const rtc = new EventEmitter()
+  const ai = await AgoraVoiceAI.init({
+    rtcEngine: rtc,
+    renderMode: TranscriptHelperMode.TEXT,
+    enableLog: false,
+  })
+  const localUid = 'u_synthetic-shopkeeper',
+    agentUid = 'a_synthetic-assistant'
+  let rawUserUid = '',
+    items: Transcript[] = []
+  ai.on(AgoraVoiceAIEvents.TRANSCRIPT_UPDATED, (history) => {
+    rawUserUid = history.find((item) => item.metadata?.object === 'user.transcription')?.uid || ''
+    items = normalizeTranscripts(history, localUid, agentUid)
+  })
+  const emit = (message: Record<string, unknown>) =>
+    rtc.emit('stream-message', agentUid, new TextEncoder().encode(JSON.stringify(message)))
+  try {
+    ai.subscribeMessage('synthetic-transcript-regression')
+    emit({ object: 'user.transcription', text: 'दो किलो', turn_id: 1, stream_id: 1, final: false })
+    assert.equal(
+      rawUserUid,
+      '0',
+      'The installed toolkit uses its own local-user marker, not the RTC account UID',
+    )
+    assert.equal(items[0]?.uid, localUid)
+    assert.equal(
+      items[0]?.status,
+      0,
+      'Interim speech may display but must not execute a shop command',
+    )
+
+    emit({
+      object: 'user.transcription',
+      text: 'दो किलो चीनी का बिल बनाओ',
+      turn_id: 1,
+      stream_id: 1,
+      final: true,
+    })
+    emit({
+      object: 'assistant.transcription',
+      text: 'चीनी का बिल',
+      turn_id: 1,
+      stream_id: 2,
+      turn_status: 0,
+    })
+    let panels = conversationPanels(items, localUid)
+    assert.equal(panels.users.length, 1)
+    assert.equal(panels.users[0].status, 1)
+    assert.equal(panels.response, 'चीनी का बिल', 'Show the reply while it is still arriving')
+    emit({
+      object: 'assistant.transcription',
+      text: 'चीनी का बिल तैयार कर रहा हूँ।',
+      turn_id: 1,
+      stream_id: 2,
+      turn_status: 1,
+    })
+    panels = conversationPanels(items, localUid)
+    assert.equal(
+      items.length,
+      2,
+      'Full-history updates replace previous text instead of duplicating turns',
+    )
+    assert.match(
+      renderToStaticMarkup(
+        <LiveTranscript compact listening items={panels.users} localUid={localUid} />,
+      ),
+      /दो किलो चीनी का बिल बनाओ/,
+    )
+    assert.match(
+      renderToStaticMarkup(<AIResponse simple language="hi" response={panels.response} />),
+      /चीनी का बिल तैयार कर रहा हूँ/,
+    )
+  } finally {
+    ai.unsubscribe()
+    ai.destroy()
+  }
+})
+
+test('unrelated participants and an assistant using UID zero cannot impersonate the shopkeeper', () => {
+  const items = normalizeTranscripts(
+    [
+      {
+        uid: '0',
+        turn_id: 1,
+        text: 'not user speech',
+        status: 1,
+        metadata: { object: 'assistant.transcription' },
+      },
+      {
+        uid: 'stranger',
+        turn_id: 2,
+        text: 'unrelated',
+        status: 1,
+        metadata: { object: 'user.transcription' },
+      },
+    ],
+    'shopkeeper',
+    'agent',
+  )
+  assert.equal(items.length, 0)
+})
+
+test('RTC startup subscribes Signaling before publishing and delivers real toolkit events to the UI', async (t) => {
+  const calls: string[] = []
+  const session: RTCSession = {
+    sessionId: 'synthetic-session',
+    appId: 'synthetic-app',
+    channel: 'synthetic-channel',
+    uid: 'u_shopkeeper',
+    agentUid: 'a_agent',
+    token: 'synthetic-not-a-real-token',
+    expiresAt: new Date(Date.now() + 60000).toISOString(),
+  }
+  let received: Transcript[] = []
+  let signaling: FakeSignaling
+  class FakeSignaling extends EventEmitter {
+    subscribed = false
+    constructor() {
+      super()
+      signaling = this
+    }
+    addEventListener(event: string, handler: (...args: any[]) => void) {
+      this.on(event, handler)
+    }
+    removeEventListener(event: string, handler: (...args: any[]) => void) {
+      this.off(event, handler)
+    }
+    async login() {
+      calls.push('login')
+    }
+    async subscribe(channel: string) {
+      assert.equal(channel, session.channel)
+      this.subscribed = true
+      calls.push('subscribe')
+    }
+    async unsubscribe(channel: string) {
+      assert.equal(channel, session.channel)
+      this.subscribed = false
+      calls.push('unsubscribe')
+    }
+    async logout() {
+      calls.push('logout')
+    }
+    async publish() {}
+    async renewToken() {}
+    deliver(message: Record<string, unknown>) {
+      assert(this.subscribed, 'No channel messages can arrive until RTM subscribe completes')
+      this.emit('message', {
+        channelName: session.channel,
+        publisher: session.agentUid,
+        messageType: 'STRING',
+        message: JSON.stringify(message),
+      })
+    }
+  }
+  const client = Object.assign(new EventEmitter(), {
+    async join() {
+      assert(signaling.subscribed)
+      calls.push('join')
+    },
+    async publish() {
+      calls.push('publish')
+      signaling.deliver({
+        object: 'user.transcription',
+        text: 'दो किलो चीनी',
+        turn_id: 1,
+        stream_id: 1,
+        final: true,
+      })
+      signaling.deliver({
+        object: 'assistant.transcription',
+        text: 'बिल तैयार कर रहा हूँ।',
+        turn_id: 1,
+        stream_id: 2,
+        turn_status: 1,
+      })
+    },
+    async leave() {
+      calls.push('leave')
+    },
+    async renewToken() {},
+  })
+  t.mock.module('agora-rtc-sdk-ng', {
+    defaultExport: {
+      setLogLevel() {},
+      disableLogUpload() {},
+      createClient: () => client,
+      createMicrophoneAudioTrack: async () => ({
+        stop() {
+          calls.push('mic-stop')
+        },
+        close() {
+          calls.push('mic-close')
+        },
+        async setMuted() {},
+      }),
+    },
+  })
+  t.mock.module('agora-rtm', { defaultExport: { RTM: FakeSignaling } })
+  const { connectRTC } = await import('../src/components/voice/rtc-client')
+  const handle = await connectRTC(session, {
+    state() {},
+    agent() {},
+    microphone() {},
+    audio() {},
+    speaking() {},
+    interrupted() {},
+    metrics() {},
+    reconnecting() {},
+    error(message) {
+      assert.fail(message)
+    },
+    renew: async () => session,
+    transcripts(items) {
+      received = items
+    },
+  })
+  try {
+    assert(calls.indexOf('subscribe') < calls.indexOf('publish'))
+    const panels = conversationPanels(received, session.uid)
+    assert.equal(panels.users[0]?.text, 'दो किलो चीनी')
+    assert.equal(panels.response, 'बिल तैयार कर रहा हूँ।')
+  } finally {
+    await handle.leave()
+  }
+  assert(calls.includes('mic-close'))
+  assert(calls.indexOf('unsubscribe') < calls.indexOf('logout'))
+})

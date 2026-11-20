@@ -14,9 +14,9 @@ flowchart LR
   LS --> TS[Bulbul REST / HTTP stream]
   TS --> SP[Speaker]
   M --> A[Agora RTC session]
-  A --> AA[Agora-managed Deepgram]
+  A --> AA[Agora ARES managed Hindi ASR]
   AA --> LA[Agora-managed OpenAI]
-  LA --> TA[Agora-managed OpenAI TTS]
+  LA --> TA[Murf Falcon Hindi TTS via Agora BYOK]
   TA --> SP
   LS --> C[Validated internal commands]
   LA --> C
@@ -57,9 +57,12 @@ is `executeVoiceCommand()` and the existing confirmation transaction.
 - [Sarvam HTTP streaming](https://docs.sarvam.ai/api-reference/text-to-speech/convert-stream):
   `POST /text-to-speech/stream` returns binary audio. The app requests MP3 and
   forwards the stream server-side. It does not expose a key in a WebSocket URL.
-- [Agora managed stages](https://docs.agora.io/en/ai/platform/build/managed-mode):
-  Deepgram Nova 3/2 ASR, OpenAI GPT-4.1 Mini and other documented listed models,
-  OpenAI TTS-1. Each stage uses `credential.mode: managed`.
+- [Agora ARES](https://docs.agora.io/en/ai/platform/models/asr/ares): Agora-managed
+  Hindi ASR using `vendor: ares`, `credential.mode: managed`, and `language: hi-IN`.
+- [Agora Murf](https://docs.agora.io/en/ai/platform/models/tts/murf): Murf Falcon
+  Hindi TTS by secret reference through Agora BYOK.
+- [Agora managed mode](https://docs.agora.io/en/ai/platform/build/managed-mode):
+  the LLM uses an Agora-managed supported OpenAI model with no app-side OpenAI key.
 - [Agora agent creation](https://docs.agora.io/en/api-reference/api-ref/conversational-ai/platform/create-agent),
   [session start](https://docs.agora.io/en/api-reference/api-ref/conversational-ai/platform/start-session),
   [authentication](https://docs.agora.io/en/api-reference/api-ref/conversational-ai/platform/authentication).
@@ -77,7 +80,7 @@ voice testing, conversation logs, and usage/performance.
 | Engine | Encrypted credentials | Independent nonsecret settings |
 | --- | --- | --- |
 | Sarvam AI | `SARVAM_API_KEY` | ASR and LLM models, Bulbul model/voice, Hindi/English/auto recognition, pace, sample rate, streaming, pause/session limits |
-| Agora | `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`; optional paired `AGORA_CUSTOMER_ID` / `AGORA_CUSTOMER_SECRET` | Managed ASR/LLM/TTS selections, OpenAI voice, speech/session limits and interruption policy |
+| Agora | `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`; optional paired `AGORA_CUSTOMER_ID` / `AGORA_CUSTOMER_SECRET` | ARES Hindi ASR, managed LLM and Murf Hindi TTS, speech/session limits and interruption policy |
 
 Use the existing secure provider form. Secrets remain write-only in
 `dukaan_provider_secrets`; no keys are copied into engine settings or sessions.
@@ -90,15 +93,18 @@ API key does not enable a capability. Standalone sample generation needs only
 the key and TTS enablement, independently of conversational readiness.
 
 Agora requires an enabled Agora integration, matching project credentials and
-access/credits for the managed Conversational AI stages. Standalone Deepgram or
-OpenAI keys are neither required nor read by its managed agent. Account access,
-agent creation, session status and actual RTC audio are distinct checks.
+access/credits for the managed Conversational AI stages. ARES needs no separate
+STT account or key. Standalone Deepgram or OpenAI keys are neither required nor
+read by its managed agent. Murf is the only TTS provider in the Agora pipeline;
+its key is stored encrypted and copied to an Agora secret set server-side.
+Account access, agent creation, session status and actual RTC audio are distinct checks.
 
 ## Data and migration
 
-No new DDL migration was needed. The inspected `005_voice_sessions.sql` tables
-already contain the required settings, scoped session JSON, agent cache and
-unique confirmation receipts. Existing applied migration files were not changed.
+The additive migration `007_agora_ares_asr.sql` updates a saved Agora ASR default
+from Deepgram to ARES. Migration `008_agora_murf_tts.sql` selects Murf Falcon and
+removes obsolete Deepgram model/OpenAI voice settings. Existing unrelated records
+and provider credentials are preserved.
 
 Two independent settings rows, `sarvam` and `agora`, are added to
 `dukaan_voice_settings`; the historical `platform` row is retained for legacy

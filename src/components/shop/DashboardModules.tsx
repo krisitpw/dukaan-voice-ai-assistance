@@ -4,7 +4,17 @@ import type { Bill } from '@/payload-types'
 import { Icon, type IconName } from './ShopIcon'
 import { RecordEditor } from './BusinessModules'
 import { money, periodRange } from '@/lib/shop-utils'
-import { shopAPI, useList, button, input, ListState, Pager, Modal, ErrorBox } from './client'
+import {
+  shopAPI,
+  useList,
+  useRecordUpdates,
+  button,
+  input,
+  ListState,
+  Pager,
+  Modal,
+  ErrorBox,
+} from './client'
 import { BillEditor } from './InvoiceModules'
 type Go = (
   screen:
@@ -33,6 +43,7 @@ export function DashboardModule({
     [quick, setQuick] = useState<'products' | 'customers' | 'expenses' | null>(null),
     [version, setVersion] = useState(0),
     bills = useList('bills')
+  useRecordUpdates(() => setVersion((value) => value + 1))
   useEffect(() => {
     let active = true
     const range = periodRange('Day')
@@ -92,7 +103,7 @@ export function DashboardModule({
         <div className="quick-grid">
           {(
             [
-              ['New bill', 'Create an invoice', 'bill', 'green', () => setCreate(true)],
+              ['New bill', 'Create an invoice', 'bill', 'green', () => go('voice')],
               ['Add stock', 'Manage your inventory', 'box', 'orange', () => setQuick('products')],
               ['Customers', 'Accounts & payments', 'user', 'purple', () => go('customers')],
               [

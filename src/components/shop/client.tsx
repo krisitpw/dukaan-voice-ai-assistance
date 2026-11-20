@@ -6,6 +6,18 @@ import type { Config } from '@/payload-types'
 import { readLocal, saveLocal } from '@/lib/offline-store'
 export type Resource = 'products' | 'customers' | 'bills' | 'expenses' | 'payments'
 export type RecordFor<C extends Resource> = Config['collections'][C]
+export function notifyShopRecordsChanged() {
+  window.dispatchEvent(new Event('dukaan-records-changed'))
+}
+export function useRecordUpdates(onChange: () => void) {
+  const latest = useRef(onChange)
+  latest.current = onChange
+  useEffect(() => {
+    const update = () => latest.current()
+    window.addEventListener('dukaan-records-changed', update)
+    return () => window.removeEventListener('dukaan-records-changed', update)
+  }, [])
+}
 export async function shopAPI<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
   const response = await fetch(path, {
     method: method || (body ? 'POST' : 'GET'),
@@ -15,7 +27,17 @@ export async function shopAPI<T = any>(path: string, body?: unknown, method?: st
       : {}),
   })
   const result = await response.json()
-  if (!response.ok) throw new Error(result.error?.message || 'Request failed. Please retry.')
+  if (!response.ok) {
+    const error = new Error(result.error?.message || 'Request failed. Please retry.') as Error & {
+      code?: string
+      details?: unknown
+      status?: number
+    }
+    error.code = result.error?.code
+    error.details = result.error?.details
+    error.status = response.status
+    throw error
+  }
   return result as T
 }
 export function useList<C extends Resource>(resource: C, query = '', page = 1) {
@@ -27,6 +49,7 @@ export function useList<C extends Resource>(resource: C, query = '', page = 1) {
     [offline, setOffline] = useState(false),
     [version, setVersion] = useState(0)
   const refresh = useCallback(() => setVersion((value) => value + 1), [])
+  useRecordUpdates(refresh)
   useEffect(() => {
     let current = true
     setLoading(true)
@@ -64,6 +87,7 @@ export function useAll<C extends Resource>(resource: C) {
     [error, setError] = useState(''),
     [version, setVersion] = useState(0)
   const refresh = useCallback(() => setVersion((value) => value + 1), [])
+  useRecordUpdates(refresh)
   useEffect(() => {
     let current = true
     void (async () => {

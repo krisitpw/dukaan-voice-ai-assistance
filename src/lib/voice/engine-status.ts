@@ -4,6 +4,7 @@ import { credentialStatus } from '../provider-credentials'
 import { getStore } from '../mysql/store'
 import { agoraClient } from './agora'
 import { ApiError } from '../api-error'
+import { activeMurfIntegration } from '../murf'
 export async function engineReadiness() {
   const [sarvam, agora, sc, ac] = await Promise.all([
     getEngineSettings('sarvam'),
@@ -40,6 +41,18 @@ export async function engineReadiness() {
         error instanceof ApiError ? error.message : 'Review the Agora project configuration.',
       )
     }
+  if (agora.ttsProvider === 'murf') {
+    try {
+      await activeMurfIntegration(true)
+      const murfCredentials = await credentialStatus('murf')
+      if (!murfCredentials.configured)
+        agoraIssues.push('Save the Murf API key in its encrypted AI Provider configuration.')
+    } catch (error) {
+      agoraIssues.push(
+        error instanceof ApiError ? error.message : 'Review the enabled default Murf TTS integration.',
+      )
+    }
+  }
   if (
     !(
       await store.count({
@@ -69,7 +82,7 @@ export async function engineReadiness() {
         issues: agoraIssues,
         credentialsConfigured: ac.configured,
         notice:
-          'Agora-managed stages use only Agora account access and credits. No Sarvam or standalone provider key is used.',
+          'Agora ARES provides managed Hindi recognition, Agora-managed OpenAI understands commands, and Murf Falcon 2.1 streams Hindi speech through an Agora BYOK secret.',
       },
     },
   }

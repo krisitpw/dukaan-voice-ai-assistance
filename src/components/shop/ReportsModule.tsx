@@ -2,7 +2,16 @@
 import { Icon, type IconName } from './ShopIcon'
 import { useEffect, useMemo, useState } from 'react'
 import { periodRange, money, type Period } from '@/lib/shop-utils'
-import { shopAPI, download, button, ErrorBox, ModuleIntro, tabs, tab } from './client'
+import {
+  shopAPI,
+  useRecordUpdates,
+  download,
+  button,
+  ErrorBox,
+  ModuleIntro,
+  tabs,
+  tab,
+} from './client'
 type Summary = {
   sales: number
   expenses: number
@@ -18,6 +27,7 @@ export default function ReportsModule({ header }: { header: React.ReactNode }) {
     [error, setError] = useState(''),
     [loading, setLoading] = useState(true),
     [version, setVersion] = useState(0)
+  useRecordUpdates(() => setVersion((value) => value + 1))
   const range = useMemo(() => periodRange(period), [period, version]),
     query = `from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`
   useEffect(() => {
@@ -38,7 +48,7 @@ export default function ReportsModule({ header }: { header: React.ReactNode }) {
     return () => {
       current = false
     }
-  }, [query])
+  }, [query, version])
   return (
     <div>
       {header}

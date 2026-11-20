@@ -57,6 +57,7 @@ export async function POST(request: Request, context: { params: Promise<{ sessio
         await saveConversation(tx, session, conversation)
         return {
           ...result,
+          draft: conversation.draft || null,
           saved: false,
           lastConfirmed: conversation.lastSaved || null,
           confirmationRequired: Boolean(conversation.draft),

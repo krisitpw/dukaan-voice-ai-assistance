@@ -1,24 +1,37 @@
 'use client'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Draft } from '@/lib/voice/repository'
 import { Field, input, button, useAll, ErrorBox } from '../shop/client'
-import { money } from '@/lib/shop-utils'
+import { money, indiaDay } from '@/lib/shop-utils'
 export default function DraftReview({
   draft,
   test,
   onConfirm,
+  disabled = false,
 }: {
   draft: Draft
   test: boolean
   onConfirm: (edits: Record<string, unknown>) => Promise<void>
+  disabled?: boolean
 }) {
   const [data, setData] = useState<Record<string, any>>({ ...draft.data }),
     [busy, setBusy] = useState(false),
     [error, setError] = useState('')
+  const [formRevision, setFormRevision] = useState(draft.revision),
+    [dirty, setDirty] = useState(false)
+  const changedWhileEditing = dirty && formRevision !== draft.revision
+  useEffect(() => {
+    if (!dirty) {
+      setData({ ...draft.data })
+      setFormRevision(draft.revision)
+    }
+  }, [draft.revision, dirty])
   const customers = useAll('customers'),
     products = useAll('products')
-  const change = (key: string, value: unknown) =>
+  const change = (key: string, value: unknown) => {
+    setDirty(true)
     setData((current) => ({ ...current, [key]: value }))
+  }
   const field = (key: string, label: string, type = 'text') => (
     <Field label={label}>
       <input
@@ -26,7 +39,15 @@ export default function DraftReview({
         type={type}
         step={type === 'number' ? 'any' : undefined}
         value={data[key] ?? ''}
-        required={key === 'amount' || key === 'description' || key === 'quantity'}
+        required={[
+          'amount',
+          'description',
+          'quantity',
+          'name',
+          'phone',
+          'sku',
+          'salePrice',
+        ].includes(key)}
         onChange={(event) =>
           change(
             key,
@@ -45,17 +66,48 @@ export default function DraftReview({
       className="space-y-4"
       onSubmit={async (event) => {
         event.preventDefault()
+        if (changedWhileEditing || disabled) return
         setBusy(true)
         setError('')
         try {
           const fields =
-            draft.resource === 'bills'
-              ? ['items', 'customerName', 'customer', 'discount', 'paymentMethod', 'paymentStatus']
-              : draft.resource === 'expenses'
-                ? ['amount', 'description']
-                : draft.resource === 'payments'
-                  ? ['amount', 'customer']
-                  : ['quantity', 'product']
+            draft.resource === 'products'
+              ? [
+                  'name',
+                  'sku',
+                  'unit',
+                  'salePrice',
+                  'purchasePrice',
+                  'category',
+                  'barcode',
+                  'lowStockAt',
+                  ...(draft.operation === 'update' ? [] : ['stock']),
+                ]
+              : draft.resource === 'customers'
+                ? ['name', 'phone', 'address', 'notes', 'openingBalance']
+                : draft.resource === 'bills' && draft.operation === 'update'
+                  ? ['customerName', 'notes']
+                  : draft.resource === 'bills'
+                    ? [
+                        'items',
+                        'customerName',
+                        'customer',
+                        'discount',
+                        'paymentMethod',
+                        'paymentStatus',
+                      ]
+                    : draft.resource === 'expenses'
+                      ? [
+                          'amount',
+                          'description',
+                          'category',
+                          'expenseDate',
+                          'paymentMethod',
+                          'notes',
+                        ]
+                      : draft.resource === 'payments'
+                        ? ['amount', 'customer']
+                        : ['quantity', 'product']
           await onConfirm(
             Object.fromEntries(
               fields.filter((key) => data[key] !== undefined).map((key) => [key, data[key]]),
@@ -72,7 +124,60 @@ export default function DraftReview({
         Review and correct the details. The server recalculates totals and checks stock when you
         confirm.
       </p>
-      {draft.resource === 'bills' && (
+      {changedWhileEditing && (
+        <div role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-900">
+          आपकी नई बात से ड्राफ्ट बदला है। लिखे हुए बदलाव सुरक्षित हैं। सेव करने से पहले नया ड्राफ्ट जाँचें।{' '}
+          <button
+            type="button"
+            className="mt-2 block font-bold underline"
+            onClick={() => {
+              setData({ ...draft.data })
+              setDirty(false)
+              setFormRevision(draft.revision)
+            }}
+          >
+            नया ड्राफ्ट देखें
+          </button>
+        </div>
+      )}
+      {draft.resource === 'bills' && draft.operation === 'update' && (
+        <>
+          {field('customerName', 'ग्राहक का नाम')}
+          {field('notes', 'नोट')}
+        </>
+      )}
+      {draft.resource === 'products' && (
+        <>
+          {field('name', 'सामान का नाम')}
+          {field('sku', 'SKU / सामान कोड')}
+          <Field label="इकाई">
+            <select
+              className={input}
+              value={data.unit || 'piece'}
+              onChange={(e) => change('unit', e.target.value)}
+            >
+              {['piece', 'kg', 'g', 'l', 'ml', 'pack', 'box'].map((unit) => (
+                <option key={unit}>{unit}</option>
+              ))}
+            </select>
+          </Field>
+          {field('salePrice', 'बिक्री की कीमत (₹)', 'number')}
+          {field('purchasePrice', 'खरीद की कीमत (₹)', 'number')}
+          {draft.operation !== 'update' && field('stock', 'शुरुआती स्टॉक', 'number')}
+          {field('category', 'श्रेणी')}
+          {field('lowStockAt', 'कम स्टॉक की सीमा', 'number')}
+        </>
+      )}
+      {draft.resource === 'customers' && (
+        <>
+          {field('name', 'ग्राहक का नाम')}
+          {field('phone', 'मोबाइल नंबर')}
+          {field('address', 'पता')}
+          {field('notes', 'नोट')}
+          {field('openingBalance', 'शुरुआती बकाया (₹)', 'number')}
+        </>
+      )}
+      {draft.resource === 'bills' && draft.operation !== 'update' && (
         <>
           {field('customerName', 'Customer name')}
           {(data.items || []).map((item: any, index: number) => (
@@ -144,6 +249,45 @@ export default function DraftReview({
         <>
           {field('description', 'Expense description')}
           {field('amount', 'Amount (₹)', 'number')}
+          <Field label="खर्च की श्रेणी">
+            <select
+              className={input}
+              value={data.category || 'other'}
+              onChange={(e) => change('category', e.target.value)}
+            >
+              {['stock', 'rent', 'utilities', 'delivery', 'salary', 'maintenance', 'other'].map(
+                (category) => (
+                  <option key={category}>{category}</option>
+                ),
+              )}
+            </select>
+          </Field>
+          <Field label="तारीख">
+            <input
+              className={input}
+              type="date"
+              required
+              value={data.expenseDate ? indiaDay(data.expenseDate) : ''}
+              onChange={(e) =>
+                change(
+                  'expenseDate',
+                  e.target.value ? new Date(`${e.target.value}T00:00:00+05:30`).toISOString() : '',
+                )
+              }
+            />
+          </Field>
+          <Field label="भुगतान का तरीका">
+            <select
+              className={input}
+              value={data.paymentMethod || 'cash'}
+              onChange={(e) => change('paymentMethod', e.target.value)}
+            >
+              {['cash', 'upi', 'card', 'bank'].map((method) => (
+                <option key={method}>{method}</option>
+              ))}
+            </select>
+          </Field>
+          {field('notes', 'नोट')}
         </>
       )}
       {draft.resource === 'payments' && (
@@ -205,7 +349,13 @@ export default function DraftReview({
       )}
       <button
         className={`${button} w-full`}
-        disabled={test || busy || (draft.resource === 'bills' && !data.items?.length)}
+        disabled={
+          test ||
+          disabled ||
+          changedWhileEditing ||
+          busy ||
+          (draft.resource === 'bills' && draft.operation !== 'update' && !data.items?.length)
+        }
       >
         {busy ? 'Confirming…' : 'Confirm and save'}
       </button>

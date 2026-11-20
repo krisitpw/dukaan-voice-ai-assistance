@@ -1,4 +1,5 @@
 import { parseVoiceIntent, type VoiceIntent } from './voice-contract'
+import { parseVoiceQuantity } from './voice/quantity'
 
 const units: Record<string, string> = {
   किलो: 'kg',
@@ -64,8 +65,21 @@ const numberWords: Record<string, number> = {
   ten: 10,
   bees: 20,
   बीस: 20,
+  tees: 30,
+  तीस: 30,
+  chalis: 40,
+  chaalis: 40,
+  चालीस: 40,
   pachaas: 50,
   पचास: 50,
+  saath: 60,
+  साठ: 60,
+  sattar: 70,
+  सत्तर: 70,
+  assi: 80,
+  अस्सी: 80,
+  nabbe: 90,
+  नब्बे: 90,
   sau: 100,
   सौ: 100,
 }
@@ -83,8 +97,8 @@ function normalize(text: string) {
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[०-९]/g, (digit) => String('०१२३४५६७८९'.indexOf(digit)))
-    .replace(/(\d),(?=\d{3}\b)/g, '$1')
-    .replace(/[?।!.,]+$/g, '')
+    .replace(/[?।!]+/g, ' ')
+    .replace(/(?<=\p{L})\.(?=\s|$)/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -106,18 +120,40 @@ function amountFrom(text: string): number | null {
   return numbers?.length === 1 ? Number(numbers[0]) : null
 }
 function itemFrom(text: string) {
-  const match = text.trim().match(/^(\d+(?:\.\d+)?)\s*([^\s]+)\s+(.+)$/)
-  if (!match || !units[match[2]]) return null
-  const name = match[3]
-    .replace(/\s+(?:add|jodo|jod do|जोड़ो|जोड़ दो|daalo|डालो|received|mila|मिला|hai|है|please).*$/, '')
+  const match = text
+    .replace(/\s+(?:जोड़ दो|जोड़ दीजिए|डालो|jod do|jodo|add)(?:\s+please)?$/i, '')
     .trim()
-  return name ? { name, quantity: Number(match[1]), unit: units[match[2]], unitPrice: null } : null
+    .match(
+      /^(.+?)\s*(kg|kilo|किलो|g|ग्राम|gram|grams|l|लीटर|litre|liter|ml|piece|pieces|pack|packet|packets|box)\s+(.+)$/,
+    )
+  if (!match || !units[match[2]]) return null
+  const quantity = parseVoiceQuantity(match[1].trim(), units[match[2]])
+  if (!quantity) return null
+  const priceMatch = match[3].match(
+    /^(.*?)\s+(?:₹\s*|rs\.?\s*)?(\d+(?:\.\d+)?)\s*(?:(?:रुपये?|रुपए|रुपया|rupees?|rupee|rupaye|rupay|rs\.?)\s*)?(?:(?:प्रति|per)\s*)?(?:kg|किलो|kilo|g|ग्राम|gram|grams|l|लीटर|litre|liter)?$/i,
+  )
+  const rate =
+    priceMatch &&
+    /(?:₹|rs\.?|रुपये?|रुपए|रुपया|rupees?|rupee|rupaye|rupay|प्रति|per|kg|किलो|kilo|ग्राम|gram|लीटर|litre|liter)/i.test(
+      match[3],
+    )
+      ? Number(priceMatch[2])
+      : null
+  const name = (rate === null ? match[3] : priceMatch![1])
+    .replace(
+      /\s+(?:add|jodo|jod do|जोड़ो|जोड़ दो|जोड़ दीजिए|daalo|डालो|received|mila|मिला|hai|है|please).*$/,
+      '',
+    )
+    .trim()
+  return name ? { name, quantity: quantity.quantity, unit: units[match[2]], unitPrice: rate } : null
 }
 /** Explicit shop commands. Every financial operation returns an editable draft, never a saved record. */
 export function basicCommand(text: string): VoiceIntent | null {
   const command = normalize(text),
     numbers = numeric(command)
   if (!command) return null
+  // Never reinterpret malformed numbers as separate quantities or prices.
+  if (/\d[.,]\s*[.,]|\d\.\d*\.|\d,\d|[+-]\s*\d/.test(command)) return null
   if (/-\s*\d/.test(command)) return null
   if (
     /(?:\bdon'?t\b|\bdo not\b|\bmat\b|मत|नहीं|\bsend\b|\btransfer\b|भेजो|ट्रांसफर|refund|delete|डिलीट|हटाओ)/i.test(
@@ -215,15 +251,23 @@ export function basicCommand(text: string): VoiceIntent | null {
 
   if (
     /(?:\bbill\b|बिल)/.test(command) &&
-    /(?:new|naya|नया|create|make|banao|बनाओ|बना|बनाना)/.test(command)
+    /(?:new|naya|नया|create|make|bana do|banao|बनाओ|बना|बनाना)/.test(command)
   ) {
-    const name = command.match(/^(.+?)\s+(?:ka|के लिए|का)\s+(?:bill|बिल)/)?.[1]
-    const body = numbers.replace(
-      /^.*?(?:banao|बनाओ|बना दो|create bill|make (?:a )?(?:new )?bill)\s*[:,-]?\s*/,
-      '',
+    const name = command.match(/^(.+?)\s+(?:ka|के लिए|का|ke liye)\s+(?:bill|बिल)/)?.[1]
+    const body = numeric(
+      command
+        .replace(
+          /^.*?(?:bana do|banao|बनाओ|बना दो|create bill|make (?:a )?(?:new )?bill)\s*[:,-]?\s*/,
+          '',
+        )
+        .replace(/^(?:(?:मेरे|इस|मौजूदा)\s+)?(?:बिल\s+में|bill\s+(?:mein|me))\s+/i, '')
+        .replace(/^(?:add|जोड़ो|जोड़ दीजिए)\s+/i, '')
+        // Strip the verb before numeric() turns the word “दो/do” into 2.
+        .replace(/\s+(?:जोड़ दो|जोड़ दीजिए|जोड़ो|डालो|jod do|jodo|add)(?:\s+please)?$/i, ''),
     )
     const parts = body.split(/\s+(?:aur|और|and)\s+|,\s*/)
     const items = parts.map(itemFrom).filter((value) => value !== null)
+    if (items.length && items.length !== parts.filter((part) => part.trim()).length) return null
     return parseVoiceIntent({
       intent: 'create_bill',
       customer: { name: name || null },

@@ -5,6 +5,8 @@ import { deepgramLanguage } from './speech-language'
 import { getStore } from '@/lib/mysql/store'
 import { credentialStatus, resolveCredential } from './provider-credentials'
 import { providerCatalog, modelIssue, type AIProvider } from './provider-catalog'
+import { murfSpeechStream } from './murf'
+import { normalizeMurfSettings, type MurfSettings } from './murf-contract'
 
 export async function activeProvider(capability: 'stt' | 'llm' | 'tts' | 'whatsapp' | 'transport') {
   const payload = await getStore()
@@ -131,9 +133,10 @@ async function requestIntentContent(
   model: string | undefined,
   signal: AbortSignal,
   repair = false,
+  systemPrompt = intentPrompt,
 ) {
   const prompt =
-    intentPrompt +
+    systemPrompt +
     (repair
       ? '\nThe previous attempt failed JSON/schema validation. Return a complete JSON object matching the schema exactly, with no prose or Markdown. Do not invent missing financial values. Use intent unknown with helpful notes if the command is unsupported.'
       : '')
@@ -211,6 +214,40 @@ async function requestIntentContent(
   return content
 }
 
+/** Reuse the configured provider transport with an allowlisted app command schema. */
+export async function extractStructuredCommand<T>(
+  provider: Provider,
+  text: string,
+  model: string | undefined,
+  prompt: string,
+  validate: (value: unknown) => T,
+) {
+  const signal = AbortSignal.timeout(40_000)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const content = await requestIntentContent(
+      provider,
+      text,
+      model,
+      signal,
+      false,
+      prompt +
+        (attempt
+          ? '\nReturn valid JSON matching the command schema exactly. Do not invent missing financial values.'
+          : ''),
+    )
+    try {
+      return validate(JSON.parse(content.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')))
+    } catch {
+      /* Retry schema errors only; transport and authorization errors propagate. */
+    }
+  }
+  throw new ApiError(
+    502,
+    'INVALID_AI_RESPONSE',
+    'The AI provider returned an invalid command. Your draft was preserved.',
+  )
+}
+
 export async function extractIntent(provider: Provider, text: string, model?: string) {
   // Both attempts share a deadline below the shop UI's 45-second request timeout.
   const signal = AbortSignal.timeout(40_000)
@@ -235,7 +272,8 @@ export async function textToSpeech(
   text: string,
   language = 'hi-IN',
   model?: string,
-) {
+  murfSettings?: Partial<MurfSettings>,
+): Promise<Blob | Response> {
   if (provider === 'sarvam')
     return sarvamTTS({
       text,
@@ -271,6 +309,7 @@ export async function textToSpeech(
     const bytes = Uint8Array.from(atob(data.audioContent || ''), (char) => char.charCodeAt(0))
     return new Blob([bytes], { type: 'audio/mpeg' })
   }
+  if (provider === 'murf') return murfSpeechStream(text, normalizeMurfSettings(murfSettings))
   const response = await providerFetch(
     'https://api.openai.com/v1/audio/speech',
     {
@@ -284,4 +323,40 @@ export async function textToSpeech(
     'openai',
   )
   return response.blob()
+}
+
+export async function configuredTtsFallback(excludedProvider: Provider) {
+  const store = await getStore()
+  const result = await store.find({
+    collection: 'platform-integrations',
+    depth: 0,
+    limit: 100,
+    pagination: false,
+    overrideAccess: true,
+    where: {
+      and: [
+        { capability: { equals: 'tts' } },
+        { enabled: { equals: true } },
+        { isDefault: { equals: false } },
+      ],
+    },
+  })
+  const candidates = []
+  for (const integration of result.docs) {
+    const provider = integration.provider as Provider
+    if (provider === excludedProvider || !providerCatalog[provider]?.capabilities.includes('tts'))
+      continue
+    if (modelIssue(provider, 'tts', integration.model || '')) continue
+    if (!(await providerStatus(provider)).configured) continue
+    candidates.push(integration)
+  }
+  return uniqueTtsFallback(candidates, excludedProvider)
+}
+
+export function uniqueTtsFallback<T extends { provider: string }>(
+  candidates: T[],
+  excludedProvider: string,
+) {
+  const eligible = candidates.filter((candidate) => candidate.provider !== excludedProvider)
+  return eligible.length === 1 ? eligible[0] : null
 }

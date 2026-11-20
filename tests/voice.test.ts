@@ -6,16 +6,25 @@ import { randomUUID, createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 const { defaultVoiceSettings, voiceSettingsSchema, isExplicitConfirmation } =
   await import('../src/lib/voice/catalog')
-const { buildAgent, rtcClientToken, rtcAgentToken, agoraCall, isEndedAgoraSession } =
-  await import('../src/lib/voice/agora')
+const {
+  buildAgent,
+  rtcClientToken,
+  rtcAgentToken,
+  agoraCall,
+  isEndedAgoraSession,
+  ensureMurfAgoraSecret,
+} = await import('../src/lib/voice/agora')
 const { sarvamTTS, sarvamASR, sarvamTTSStream, sarvamSpeechSchema } =
   await import('../src/lib/voice/sarvam')
 const { commandSchema, runCommand } = await import('../src/lib/voice/commands')
+const { localAgoraCommand } = await import('../src/lib/voice/conversation')
+const { resolveToolOrigin } = await import('../src/lib/voice/tool-origin')
 const { loadSession, saveConversation, readConversation, confirmDraft } =
   await import('../src/lib/voice/repository')
 const { getStore } = await import('../src/lib/mysql/store')
 const { getPool } = await import('../src/lib/mysql/database')
 const { modelIssue } = await import('../src/lib/provider-catalog')
+const { defaultMurfSettings } = await import('../src/lib/murf-contract')
 const require = createRequire(import.meta.url)
 const { AccessToken2 } = require('agora-token/src/AccessToken2')
 const {
@@ -26,6 +35,12 @@ const {
   agoraEngineSchema,
 } = await import('../src/lib/voice/engines')
 const agoraSettings = agoraSnapshot(defaultAgoraEngine)
+const testMurf = {
+  ...defaultMurfSettings,
+  id: 'murf-test',
+  model: defaultMurfSettings.model,
+  isDefault: true,
+}
 test('voice provider contracts and confirmations', async (t) => {
   await t.test('native and standalone voice/model catalogs are not interchangeable', () => {
     assert.throws(() =>
@@ -51,7 +66,17 @@ test('voice provider contracts and confirmations', async (t) => {
   await t.test(
     'confirmation accepts explicit standalone Hindi/English yes and rejects negation or mixed instructions',
     () => {
-      for (const phrase of ['हाँ', 'हां', 'जी हाँ', 'yes', 'yes save it'])
+      for (const phrase of [
+        'हाँ',
+        'हां',
+        'जी हाँ',
+        'yes',
+        'yes save it',
+        'हाँ, सेव कर दो',
+        'हाँ, बिल बना दो',
+        'बिल सेव कर दो',
+        'yes, save bill',
+      ])
         assert(isExplicitConfirmation(phrase))
       for (const phrase of [
         'नहीं',
@@ -66,24 +91,111 @@ test('voice provider contracts and confirmations', async (t) => {
   await t.test(
     'Agora stages use managed credentials only and preserve the shared business tool',
     () => {
-      const value = buildAgent(agoraSettings, 'hi', true)
-      assert.equal(value.pipeline?.asr?.model, 'nova-3')
-      assert.equal(value.pipeline?.tts?.params?.model, 'tts-1')
+      const value = buildAgent(agoraSettings, 'hi', true, undefined, undefined, testMurf)
+      assert(!('agent_name' in value), 'ephemeral agent config must omit saved-agent metadata')
+      assert.equal(value.pipeline?.asr?.vendor, 'ares')
+      assert.equal(value.pipeline?.asr?.language, 'hi-IN')
+      assert.equal(value.pipeline?.asr?.model, undefined)
+      assert.equal(value.pipeline?.asr?.credential?.mode, 'managed')
+      assert(JSON.stringify(value.pipeline?.asr?.params).includes('चीनी'))
+      assert.equal(value.pipeline?.tts?.vendor, 'murf')
+      assert.equal(value.pipeline?.tts?.params?.model, 'FALCON')
       assert.deepEqual(value.pipeline?.tts?.credential, {
-        mode: 'managed',
+        mode: 'byok',
+        fields: { api_key: '$secrets.dukaan_dost_voice.murf_api_key' },
       })
       assert.deepEqual(value.pipeline?.turn_detection?.interruption, { mode: 'start_of_speech' })
       assert(!('advanced_features' in value))
       assert(!('properties' in value))
       assert(!value.pipeline?.llm?.tools)
-      const shop = buildAgent(agoraSettings, 'hinglish', false, {
-        url: 'https://app.example/app-api/voice/tools/test',
-        token: 'test-only-tool-capability',
-      })
+      const shop = buildAgent(
+        agoraSettings,
+        'hinglish',
+        false,
+        { url: 'https://app.example/app-api/voice/tools/test', token: 'test-only-tool-capability' },
+        undefined,
+        testMurf,
+      )
       assert.equal(shop.pipeline?.llm?.tools?.[0].name, 'ShopCommand')
       assert.equal(shop.pipeline?.llm?.tools?.[0].execution.mode, 'sync')
+      const localShop = buildAgent(
+        agoraSettings,
+        'hinglish',
+        false,
+        undefined,
+        undefined,
+        testMurf,
+        true,
+      )
+      assert.equal(localShop.pipeline?.asr?.vendor, 'ares')
+      assert.equal(localShop.pipeline?.llm?.vendor, 'openai')
+      assert.equal(localShop.pipeline?.tts?.vendor, 'murf')
+      assert.equal(localShop.pipeline?.llm?.tools, undefined)
+      assert.match(
+        String(localShop.instructions),
+        /Local browser mode: this voice agent supplies speech while the authenticated application handles supported commands/,
+      )
+      assert.match(
+        String(localShop.instructions),
+        /Never claim a save succeeded before that app result/,
+      )
     },
   )
+  await t.test(
+    'Agora Murf uses a project secret reference and keeps the key out of agent input',
+    () => {
+      const settings = agoraSnapshot(
+        agoraEngineSchema.parse({ ...defaultAgoraEngine, ttsProvider: 'murf', ttsModel: 'FALCON' }),
+      )
+      const agent = buildAgent(settings, 'hi', true, undefined, undefined, testMurf)
+      assert.equal(agent.pipeline?.tts?.vendor, 'murf')
+      assert.equal(agent.pipeline?.tts?.url, defaultMurfSettings.baseUrl)
+      assert.deepEqual(agent.pipeline?.tts?.credential, {
+        mode: 'byok',
+        fields: { api_key: '$secrets.dukaan_dost_voice.murf_api_key' },
+      })
+      assert.equal(agent.pipeline?.tts?.params?.model, 'FALCON')
+      assert.equal(agent.pipeline?.tts?.params?.voiceId, 'Namrita')
+      assert.equal(agent.pipeline?.tts?.params?.locale, 'hi-IN')
+      assert(!JSON.stringify(agent).includes('MURF_API_KEY'))
+      assert.equal(agent.pipeline?.asr?.vendor, 'ares')
+    },
+  )
+  await t.test('Agora cannot be configured to depend on Deepgram', () => {
+    assert.throws(() => agoraEngineSchema.parse({ ...defaultAgoraEngine, asrProvider: 'deepgram' }))
+    assert.equal(agoraSettings.asrProvider, 'ares')
+  })
+  await t.test('shop voice commands can keep spoken quantities and bill edits structured', () => {
+    const add = commandSchema.parse({
+      action: 'add_bill_items',
+      items: [{ name: 'चीनी', quantity: 'आधा किलो', unit: 'kg', unitPrice: 'पचास रुपये' }],
+    })
+    assert.equal(add.items[0].quantity, 'आधा किलो')
+    assert.equal(add.items[0].unitPrice, 'पचास रुपये')
+    assert.equal(
+      commandSchema.parse({ action: 'update_bill_item', query: 'चीनी' }).action,
+      'update_bill_item',
+    )
+    assert.equal(commandSchema.parse({ action: 'get_bill_total' }).action, 'get_bill_total')
+    assert.equal(commandSchema.parse({ action: 'clear_bill' }).action, 'clear_bill')
+  })
+  await t.test('Agora ARES agent initializes without a Deepgram key', () => {
+    const previous = process.env.DEEPGRAM_API_KEY,
+      previousOpenAi = process.env.APP_OPENAI_API_KEY
+    delete process.env.DEEPGRAM_API_KEY
+    delete process.env.APP_OPENAI_API_KEY
+    try {
+      const agent = buildAgent(agoraSettings, 'hinglish', true, undefined, undefined, testMurf)
+      assert.equal(agent.pipeline?.asr?.vendor, 'ares')
+      assert.equal(agent.pipeline?.asr?.language, 'hi-IN')
+      assert.equal(agent.pipeline?.tts?.vendor, 'murf')
+    } finally {
+      if (previous === undefined) delete process.env.DEEPGRAM_API_KEY
+      else process.env.DEEPGRAM_API_KEY = previous
+      if (previousOpenAi === undefined) delete process.env.APP_OPENAI_API_KEY
+      else process.env.APP_OPENAI_API_KEY = previousOpenAi
+    }
+  })
   await t.test('Sarvam cannot be configured inside an Agora agent', () => {
     assert.throws(
       () => buildAgent(sarvamSnapshot(defaultSarvamEngine), 'hi', true),
@@ -91,10 +203,12 @@ test('voice provider contracts and confirmations', async (t) => {
     )
     assert.throws(() => agoraEngineSchema.parse({ ...defaultAgoraEngine, asrProvider: 'sarvam' }))
     assert.throws(() => agoraEngineSchema.parse({ ...defaultAgoraEngine, llmProvider: 'sarvam' }))
-    const serialized = JSON.stringify(buildAgent(agoraSettings, 'hi', true))
+    const serialized = JSON.stringify(
+      buildAgent(agoraSettings, 'hi', true, undefined, undefined, testMurf),
+    )
     assert(!serialized.includes('api.sarvam.ai'))
-    assert(!serialized.includes('$secrets'))
-    assert(!serialized.includes('api_key'))
+    assert(!serialized.includes('sarvam_api_key'))
+    assert(serialized.includes('$secrets.dukaan_dost_voice.murf_api_key'))
   })
   await t.test(
     'browser tokens have RTC/RTM privileges without the server-only ConvoAI service',
@@ -166,8 +280,90 @@ test('voice provider contracts and confirmations', async (t) => {
     assert.throws(() => commandSchema.parse({ action: 'sql', query: 'DROP TABLE bills' }))
     assert.throws(() => commandSchema.parse({ action: 'draft_bill', confirmed: true }))
   })
+  await t.test('Murf BYOK provisions the Agora secret set before writing its key', async () => {
+    const calls: string[] = []
+    const client = {
+      secrets: {
+        get: async () => {
+          calls.push('get')
+          throw { statusCode: 404, body: { reason: 'ResourceNotFound' } }
+        },
+        create: async (input: any) => {
+          calls.push(`create:${input.name}:${Object.keys(input.secrets).join(',')}`)
+          return { name: input.name }
+        },
+        setKey: async () => {
+          calls.push('setKey')
+        },
+      },
+    }
+    await ensureMurfAgoraSecret(client as any, 'a'.repeat(32), 'synthetic-murf-key', {
+      requestId: 'voice-start-test',
+    })
+    assert.deepEqual(calls, ['get', 'create:dukaan_dost_voice:murf_api_key'])
+  })
+  await t.test(
+    'Agora startup diagnostics retain upstream status and reason without secrets',
+    async () => {
+      const originalError = console.error
+      console.error = () => {}
+      try {
+        await assert.rejects(
+          agoraCall(
+            async () => {
+              throw {
+                statusCode: 403,
+                requestId: 'agora-request-test',
+                body: { reason: 'ServiceNotEnabled', detail: 'Conversational AI is disabled.' },
+                headers: { Authorization: 'synthetic-private-token' },
+              }
+            },
+            { requestId: 'voice-start-test', stage: 'session_start' },
+          ),
+          (error: any) =>
+            error.status === 403 &&
+            error.code === 'AGORA_SERVICENOTENABLED' &&
+            error.details.stage === 'session_start' &&
+            error.details.agoraRequestId === 'agora-request-test' &&
+            !JSON.stringify(error.details).includes('synthetic-private-token'),
+        )
+      } finally {
+        console.error = originalError
+      }
+    },
+  )
+  await t.test('localhost runs ARES sessions without remote shop callbacks', () => {
+    assert.deepEqual(
+      resolveToolOrigin({ NODE_ENV: 'development', APP_PUBLIC_URL: 'http://localhost:3000' }),
+      { mode: 'local' },
+    )
+    assert.deepEqual(resolveToolOrigin({ NODE_ENV: 'development' }), { mode: 'local' })
+    assert.throws(() =>
+      resolveToolOrigin({ NODE_ENV: 'production', APP_PUBLIC_URL: 'http://localhost:3000' }),
+    )
+    assert.deepEqual(
+      resolveToolOrigin({ NODE_ENV: 'production', APP_PUBLIC_URL: 'https://shop.example.com' }),
+      { mode: 'remote', origin: 'https://shop.example.com' },
+    )
+    const command = localAgoraCommand(
+      'रमेश के लिए बिल बना दो। दो किलो चीनी पचास रुपये किलो और एक किलो आटा चालीस रुपये किलो',
+    )
+    assert.equal(command.action, 'draft_bill')
+    assert.equal(command.customerName, 'रमेश')
+    assert.deepEqual(command.items, [
+      { name: 'चीनी', quantity: 2, unit: 'kg', unitPrice: 50 },
+      { name: 'आटा', quantity: 1, unit: 'kg', unitPrice: 40 },
+    ])
+  })
 })
 test('Sarvam adapter requests (mocked provider; no live audio)', async (t) => {
+  // Credential resolution normally checks saved secrets before environment values.
+  // Mock that read as well as HTTP; adapter tests must never touch the app DB.
+  t.mock.method(getPool(), 'query', async (sql: string, args: unknown[]) => {
+    assert.match(sql, /^SELECT ciphertext, iv, authTag FROM dukaan_provider_secrets/)
+    assert.deepEqual(args, ['sarvam', 'SARVAM_API_KEY'])
+    return [[], []]
+  })
   const originalFetch = globalThis.fetch,
     originalKey = process.env.SARVAM_API_KEY
   process.env.SARVAM_API_KEY = 'synthetic-voice-test-only'
@@ -324,7 +520,10 @@ test('official Platform SDK lifecycle uses saved agents, sessions, idempotency a
       )
     },
   })
-  const agent = await client.v3.agents.create(buildAgent(agoraSettings, 'hi', true))
+  const agent = await client.v3.agents.create({
+    ...buildAgent(agoraSettings, 'hi', true, undefined, undefined, testMurf),
+    agent_name: 'Dukaan Hindi Assistant',
+  })
   const key = randomUUID()
   const session = await client.v3.sessions.start({
     agent_id: agent.agent_id,
@@ -354,6 +553,19 @@ test('official Platform SDK lifecycle uses saved agents, sessions, idempotency a
   )
   await client.v3.sessions.stop({ agentSessionId: session.agent_session_id })
   assert(requests.at(-1)!.path.endsWith(`/sessions/${sessionId}/stop`))
+  const ephemeralAgent = buildAgent(agoraSettings, 'hi', true, undefined, undefined, testMurf)
+  await client.v3.sessions.startEphemeral({
+    transport: {
+      type: 'rtc',
+      channel: 'voice-contract-ephemeral',
+      uid: '2002',
+      subscribe_uids: ['1001'],
+      token: 'synthetic-rtc-only',
+    },
+    agent: ephemeralAgent,
+  })
+  assert(requests.at(-1)!.path.endsWith('/sessions/ephemeral'))
+  assert(!('agent_name' in requests.at(-1)!.body.agent))
 })
 test('voice drafts use existing scoped transactional business services', async (t) => {
   const rollback = new Error('ROLLBACK_VOICE_FIXTURES'),

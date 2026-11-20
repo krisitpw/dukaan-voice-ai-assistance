@@ -39,20 +39,17 @@ export const sarvamEngineSchema = z
         message: 'Use an English-Hindi persona for English.',
       })
   })
-export const agoraVoices = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] as const
 export const agoraEngineSchema = z
   .object({
     engine: z.literal('agora').default('agora'),
     credentialMode: z.literal('managed').default('managed'),
-    asrProvider: z.literal('deepgram').default('deepgram'),
-    asrModel: z.enum(['nova-3', 'nova-2']).default('nova-3'),
+    asrProvider: z.literal('ares').default('ares'),
     llmProvider: z.literal('openai').default('openai'),
     llmModel: z
       .enum(['gpt-4.1-mini', 'gpt-4o-mini', 'gpt-5-mini', 'gpt-5-nano'])
       .default('gpt-4.1-mini'),
-    ttsProvider: z.literal('openai').default('openai'),
-    ttsModel: z.literal('tts-1').default('tts-1'),
-    voice: z.enum(agoraVoices).default('alloy'),
+    ttsProvider: z.literal('murf').default('murf'),
+    ttsModel: z.literal('FALCON').default('FALCON'),
     language: z.enum(['hi', 'en', 'multi']).default('hi'),
     ...common,
   })
@@ -86,10 +83,10 @@ export function agoraSnapshot(value: AgoraEngineSettings): VoiceSettings {
     ...defaultVoiceSettings,
     ...value,
     transport: 'agora',
-    asrProvider: 'deepgram',
+    asrProvider: 'ares',
+    asrModel: 'ares',
     llmProvider: 'openai',
-    ttsProvider: 'openai',
+    ttsProvider: value.ttsProvider,
     language: value.language === 'en' ? 'en-IN' : 'hi-IN',
-    agoraVoice: value.voice,
   }
 }

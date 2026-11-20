@@ -8,6 +8,8 @@ import type { VoiceSettings } from './catalog'
 import { ApiError } from '../api-error'
 import { trackService } from '../subscriptions'
 import { voicePrompt } from './prompt'
+import { understandShopCommand } from '../command-understanding'
+import { getStore, type MySQLStore } from '../mysql/store'
 import {
   loadSession,
   readConversation,
@@ -20,6 +22,9 @@ import {
 const turnSchema = z
   .object({ sessionId: z.uuid(), turnId: z.uuid(), text: z.string().trim().min(1).max(2000) })
   .strict()
+
+export { textCommand as localAgoraCommand } from './text-command'
+
 async function interpret(
   user: VoiceUser,
   text: string,
@@ -69,51 +74,75 @@ async function interpret(
     }
   })
 }
-export async function conversationTurn(user: VoiceUser, input: unknown) {
+export async function conversationTurn(
+  user: VoiceUser,
+  input: unknown,
+  base?: MySQLStore,
+  understandLocal: typeof understandShopCommand = understandShopCommand,
+) {
   const body = turnSchema.parse(input),
-    row = await loadSession(user, body.sessionId),
+    store = base || (await getStore()),
+    row = await store.withShopLock(shopOf(user), (locked) =>
+      loadSession(user, body.sessionId, locked),
+    ),
     snapshot = readConversation(row)
   if (row.status !== 'active')
     throw new ApiError(409, 'SESSION_CLOSED', 'Start a new Sarvam conversation.')
-  if (row.config.engine !== 'sarvam')
+  const localAgora = row.config.engine === 'agora' && row.config.localToolFallback === true
+  if (row.config.engine !== 'sarvam' && !localAgora)
     throw new ApiError(
       409,
       'ENGINE_MISMATCH',
       'Agora conversation turns must use its RTC agent and scoped ShopCommand tools; the Sarvam interpreter cannot serve an Agora session.',
     )
   if (snapshot.processed?.[body.turnId]) return snapshot.processed[body.turnId]
-  const command = await interpret(
-    user,
-    body.text,
-    snapshot,
-    row.mode === 'test',
-    row.config.language || user.language || 'hi',
-    row.config.settings,
-  )
-  return withConversation(user, body.sessionId, async (store, locked, context) => {
-    if (context.processed?.[body.turnId]) return context.processed[body.turnId]
-    if (
-      (context.turnVersion || 0) !== (snapshot.turnVersion || 0) ||
-      context.revision !== snapshot.revision ||
-      context.history.length !== snapshot.history.length
-    )
-      throw new ApiError(
-        409,
-        'CONVERSATION_CHANGED',
-        'Another turn finished first. Please repeat your latest request.',
+  const command = localAgora
+    ? await understandLocal(user, body.text, snapshot)
+    : await interpret(
+        user,
+        body.text,
+        snapshot,
+        row.mode === 'test',
+        row.config.language || user.language || 'hi',
+        row.config.settings,
       )
-    const result = await executeVoiceCommand('sarvam', user, command, context, store)
-    context.turnVersion = (context.turnVersion || 0) + 1
-    context.history.push(
-      { role: 'user', content: body.text },
-      { role: 'assistant', content: result.response },
-    )
-    const reply = { ok: true, ...result, testOnly: locked.mode === 'test', saved: false }
-    context.processed = {
-      ...Object.fromEntries(Object.entries(context.processed || {}).slice(-4)),
-      [body.turnId]: reply,
-    }
-    await saveConversation(store, locked, context)
-    return reply
-  })
+  return withConversation(
+    user,
+    body.sessionId,
+    async (store, locked, context) => {
+      if (context.processed?.[body.turnId]) return context.processed[body.turnId]
+      if (
+        (context.turnVersion || 0) !== (snapshot.turnVersion || 0) ||
+        context.revision !== snapshot.revision ||
+        context.history.length !== snapshot.history.length
+      )
+        throw new ApiError(
+          409,
+          'CONVERSATION_CHANGED',
+          'Another turn finished first. Please repeat your latest request.',
+        )
+      const engine = localAgora ? 'agora' : 'sarvam'
+      const result = await executeVoiceCommand(engine, user, command, context, store)
+      context.turnVersion = (context.turnVersion || 0) + 1
+      context.history.push(
+        { role: 'user', content: body.text },
+        { role: 'assistant', content: result.response },
+      )
+      const reply = {
+        ok: true,
+        ...result,
+        draft: context.draft || null,
+        testOnly: locked.mode === 'test',
+        saved: false,
+        localFallback: localAgora,
+      }
+      context.processed = {
+        ...Object.fromEntries(Object.entries(context.processed || {}).slice(-4)),
+        [body.turnId]: reply,
+      }
+      await saveConversation(store, locked, context)
+      return reply
+    },
+    store,
+  )
 }

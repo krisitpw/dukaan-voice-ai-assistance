@@ -16,6 +16,7 @@ import { verifyDeepgramKey } from '@/lib/provider-checks'
 import { firebaseAuth } from '@/lib/firebase-admin'
 import { verifyWhatsAppConnection } from '@/lib/whatsapp'
 import { enforceRateLimit } from '@/lib/rate-limit'
+import { normalizeMurfSettings, type MurfSettingsInput } from '@/lib/murf-contract'
 
 export async function POST(request: Request) {
   let integrationId: string | undefined,
@@ -108,8 +109,22 @@ export async function POST(request: Request) {
         }
       } else if (integration.capability === 'llm')
         await extractIntent(provider, 'Show today sales', integration.model || undefined)
-      else if (integration.capability === 'tts')
-        await textToSpeech(provider, 'Namaste', 'hi-IN', integration.model || undefined)
+      else if (integration.capability === 'tts') {
+        const speech = await textToSpeech(
+          provider,
+          'नमस्ते! मैं दुकान दोस्त एआई हूँ, आपका स्मार्ट दुकान सहायक। बताइए, आज किस ग्राहक का बिल बनाना है?',
+          'hi-IN',
+          integration.model || undefined,
+          provider === 'murf'
+            ? normalizeMurfSettings(integration as unknown as MurfSettingsInput)
+            : undefined,
+        )
+        if (provider === 'murf' && speech instanceof Response) {
+          const bytes = await speech.arrayBuffer()
+          if (!bytes.byteLength)
+            throw new ApiError(502, 'EMPTY_AUDIO', 'Murf returned no audio for the Hindi test.')
+        }
+      }
     }
     await store.transaction(async (tx) => {
       await tx.update({
@@ -141,6 +156,8 @@ export async function POST(request: Request) {
         message:
           provider === 'deepgram' && verification === 'credentials'
             ? 'API key verified. Attach an audio sample to test speech recognition.'
+            : provider === 'murf'
+              ? 'Murf generated the Hindi voice test successfully.'
             : successMessage,
       },
       { headers: { 'Cache-Control': 'no-store' } },

@@ -65,3 +65,24 @@ test('Agora recovery opens the correct provider without an existing integration 
   assert.match(markup, /REST customer ID/)
   assert.match(markup, /https:\/\/console.agora.io/)
 })
+
+test('Murf setup keeps its API key masked and exposes the Hindi TTS controls', () => {
+  assert.equal(initialProviderSelection().provider, 'murf')
+  const selected = initialProviderSelection(null, 'murf')
+  assert.equal(selected.provider, 'murf')
+  assert.equal(selected.capability, 'tts')
+  assert.equal(selected.model, 'FALCON')
+  const markup = renderToStaticMarkup(
+    <ProviderEditor defaultProvider="murf" onSaved={async () => {}} />,
+  )
+  assert.match(markup, /Murf AI credentials/)
+  assert.match(markup, /type="password"/)
+  assert.match(markup, /FALCON \(Falcon 2\.1 streaming\)/)
+  assert.match(markup, /Murf Hindi voice/)
+  assert.match(markup, /Namrita/)
+  assert.match(markup, /hi-IN/)
+  assert.match(markup, /WebSocket endpoint/)
+  assert.match(markup, /Speech rate/)
+  assert.match(markup, /Pitch/)
+  assert.match(markup, /Sample rate/)
+})

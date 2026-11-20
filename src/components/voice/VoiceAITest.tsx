@@ -3,12 +3,25 @@ import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../shop/ShopIcon'
 import { Field, input, button, secondaryButton, shopAPI, ErrorBox, Modal } from '../shop/client'
 import { browserRecorder } from './browser-recorder'
-import { connectRTC, type RTCHandle, type RTCSession, type LiveTranscript } from './rtc-client'
+import {
+  connectRTC,
+  type RTCHandle,
+  type RTCSession,
+  type LiveTranscript as TranscriptItem,
+} from './rtc-client'
 import { playSpeechStream } from './stream-playback'
 import DraftReview from './DraftReview'
+import AIAvatar, { type AvatarState } from './AIAvatar'
+import LiveTranscript from './LiveTranscript'
+import AIResponse from './AIResponse'
+import VoiceBillPanel from './VoiceBillPanel'
+import ShopAccount from '../ShopAccount'
+import SessionRecoveryNotice from './SessionRecoveryNotice'
+import { BillEditor } from '../shop/InvoiceModules'
+import type { BillEditorValues } from '../shop/InvoiceModules'
+import { money } from '@/lib/shop-utils'
 import { isExplicitConfirmation, v3Voices, v4Voices } from '@/lib/voice/catalog'
 import {
-  agoraVoices,
   comparisonSentences,
   defaultAgoraEngine,
   defaultSarvamEngine,
@@ -17,11 +30,20 @@ import {
   type AgoraEngineSettings,
 } from '@/lib/voice/engines'
 import type { Draft } from '@/lib/voice/repository'
+import { conversationPanels } from '@/lib/voice/transcripts'
+import { incompleteDraftMessage } from '@/lib/voice/draft-feedback'
+import { createVoiceCommandQueue } from '@/lib/voice/command-queue'
+import { voiceScreens, type VoiceScreen, type VoiceNavigation } from '@/lib/voice/navigation'
 type Session = Partial<RTCSession> & {
   sessionId: string
   engine: VoiceEngine
   mode: 'test' | 'shop'
   expiresAt: string
+  localToolFallback?: boolean
+  draft?: Draft | null
+  lastResponse?: string | null
+  language?: 'hi' | 'hinglish' | 'en'
+  settings?: SarvamEngineSettings | AgoraEngineSettings
 }
 type Engines = {
   sarvam: { settings: SarvamEngineSettings; issues: string[]; ttsIssues: string[] }
@@ -29,13 +51,136 @@ type Engines = {
 }
 type Message = { role: 'user' | 'assistant'; text: string }
 const ms = (value: number | null) => (value === null ? '—' : `${Math.round(value)} ms`)
-export default function VoiceAITest() {
+function isExplicitCancellation(value: string) {
+  return /^(?:cancel(?: the)?(?: current)? bill|cancel billing task|cancel session|stop this bill|बिल कैंसल(?: कर दो| कर दीजिए)?|बिल रद्द(?: कर दो| कर दीजिए)?|रद्द कर दो|रद्द कर दीजिए)$/i.test(
+    value
+      .normalize('NFKC')
+      .trim()
+      .replace(/[.!?।]+$/g, ''),
+  )
+}
+export default function VoiceAITest({
+  embedded = false,
+  onBill,
+  onNavigateToBills,
+  visible = true,
+  onNavigate,
+  onRecordsChanged,
+  initialInputMode = 'live',
+}: {
+  embedded?: boolean
+  onBill?: (id: string) => void
+  onNavigateToBills?: () => void
+  visible?: boolean
+  onNavigate?: (screen: VoiceScreen, id?: string) => void
+  onRecordsChanged?: () => void
+  initialInputMode?: 'live' | 'dictation'
+}) {
+  const [inputMode, setInputMode] = useState<'live' | 'dictation'>(initialInputMode)
+  const [dictationText, setDictationText] = useState('')
+  const [dictationDraft, setDictationDraft] = useState<Draft | null>(null)
+  const [dictationId, setDictationId] = useState<string | undefined>()
+  const [dictationBusy, setDictationBusy] = useState(false)
+  const [dictationError, setDictationError] = useState('')
+  const [dictationMessages, setDictationMessages] = useState<Message[]>([])
+  const dictationRequest = useRef<string | null>(null)
+  const dictationPendingTurn = useRef<{ text: string; turnId: string } | null>(null)
+  const dictationLock = useRef(false)
+  async function processDictation() {
+    const command = dictationText.trim()
+    if (!command || dictationLock.current) return
+    dictationLock.current = true
+    setDictationBusy(true)
+    setDictationError('')
+    dictationRequest.current ||= crypto.randomUUID()
+    if (dictationPendingTurn.current?.text !== command)
+      dictationPendingTurn.current = { text: command, turnId: crypto.randomUUID() }
+    try {
+      const result = await shopAPI('/app-api/dictation/turn', {
+        sessionId: dictationId,
+        requestId: dictationRequest.current,
+        turnId: dictationPendingTurn.current!.turnId,
+        text: command,
+      })
+      if (!alive.current) return
+      setDictationId(result.sessionId)
+      setDictationDraft(result.draft || null)
+      setDictationMessages((previous) => [
+        ...previous.slice(-18),
+        { role: 'user', text: command },
+        {
+          role: 'assistant',
+          text: result.confirmationRequested
+            ? `${result.response} Review the draft and press Save to confirm. Nothing has been saved.`
+            : result.response,
+        },
+      ])
+      dictationPendingTurn.current = null
+    } catch (failure) {
+      if (alive.current) setDictationError((failure as Error).message)
+    } finally {
+      dictationLock.current = false
+      if (alive.current) setDictationBusy(false)
+    }
+  }
+  async function saveDictation(values?: BillEditorValues) {
+    if (!dictationId || !dictationDraft || dictationLock.current) return
+    dictationLock.current = true
+    setDictationBusy(true)
+    setDictationError('')
+    try {
+      const result = await shopAPI('/app-api/voice/conversation/confirm', {
+        sessionId: dictationId,
+        revision: dictationDraft.revision,
+        confirmation: 'हाँ',
+        ...(values ? { edits: values } : {}),
+      })
+      if (!alive.current) return
+      setDictationDraft(null)
+      setDictationMessages((previous) => [
+        ...previous,
+        { role: 'assistant', text: result.message || 'Saved. No duplicate was created.' },
+      ])
+      onRecordsChanged?.()
+      if (result.resource === 'bills') onBill?.(result.recordId)
+    } catch (failure) {
+      if (alive.current) setDictationError((failure as Error).message)
+      if (values) throw failure // BillEditor retains form values on rejection.
+    } finally {
+      dictationLock.current = false
+      if (alive.current) setDictationBusy(false)
+    }
+  }
+  async function cancelDictation() {
+    if (!dictationId || !dictationDraft || dictationLock.current) return
+    dictationLock.current = true
+    setDictationBusy(true)
+    setDictationError('')
+    try {
+      const result = await shopAPI(
+        '/app-api/voice/conversation/draft',
+        {
+          sessionId: dictationId,
+          revision: dictationDraft.revision,
+        },
+        'DELETE',
+      )
+      if (!alive.current) return
+      setDictationDraft(null)
+      setDictationMessages((previous) => [...previous, { role: 'assistant', text: result.message }])
+    } catch (failure) {
+      if (alive.current) setDictationError((failure as Error).message)
+    } finally {
+      dictationLock.current = false
+      if (alive.current) setDictationBusy(false)
+    }
+  }
   const [engines, setEngines] = useState<Engines | null>(null),
-    [engine, setEngine] = useState<VoiceEngine>('sarvam'),
+    [engine, setEngine] = useState<VoiceEngine>(embedded ? 'agora' : 'sarvam'),
     [sarvam, setSarvam] = useState(defaultSarvamEngine),
     [agora, setAgora] = useState(defaultAgoraEngine)
   const [session, setSession] = useState<Session | null>(null),
-    [mode, setMode] = useState<'test' | 'shop'>('test'),
+    [mode, setMode] = useState<'test' | 'shop'>(embedded ? 'shop' : 'test'),
     [language, setLanguage] = useState<'hi' | 'hinglish' | 'en'>('hi')
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
@@ -45,9 +190,16 @@ export default function VoiceAITest() {
     [recording, setRecording] = useState(false),
     [microphone, setMicrophone] = useState('Not requested'),
     [agent, setAgent] = useState(false),
-    [audioReceived, setAudioReceived] = useState(false)
+    [audioReceived, setAudioReceived] = useState(false),
+    [speaking, setSpeaking] = useState(false),
+    [completed, setCompleted] = useState(false)
+  const [usageLimited, setUsageLimited] = useState(false),
+    [manualBill, setManualBill] = useState(false),
+    [planOpen, setPlanOpen] = useState(false)
+  const [assistantReply, setAssistantReply] = useState('')
+  const [recoverSessionId, setRecoverSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([]),
-    [transcripts, setTranscripts] = useState<LiveTranscript[]>([]),
+    [transcripts, setTranscripts] = useState<TranscriptItem[]>([]),
     [draft, setDraft] = useState<Draft | null>(null),
     [review, setReview] = useState(false),
     [text, setText] = useState('')
@@ -63,8 +215,11 @@ export default function VoiceAITest() {
       Array<{ voice: string; url: string; latency: number; text: string }>
     >([])
   const active = useRef<Session | null>(null),
+    commandQueue = useRef(createVoiceCommandQueue()),
     rtc = useRef<RTCHandle | null>(null),
     rtcAbort = useRef<AbortController | null>(null),
+    receiptAudio = useRef<HTMLAudioElement | null>(null),
+    receiptUrl = useRef<string | null>(null),
     recorder = useRef<Awaited<ReturnType<typeof browserRecorder>> | null>(null),
     micPending = useRef(false),
     audioAbort = useRef<AbortController | null>(null),
@@ -76,8 +231,19 @@ export default function VoiceAITest() {
     epoch = useRef(0),
     began = useRef(0),
     seen = useRef(new Set<string>()),
+    lastSessionId = useRef<string | null>(null),
+    lastLocalUid = useRef<string | undefined>(undefined),
     draftRef = useRef<Draft | null>(null),
     confirming = useRef(false),
+    finishing = useRef(false),
+    pendingBillId = useRef<string | null>(null),
+    ending = useRef<Promise<boolean> | null>(null),
+    dismissedRevision = useRef<number | null>(null),
+    lastNavigation = useRef(''),
+    lastPresentedDraft = useRef(0),
+    lastServerResponse = useRef(''),
+    lastAgentText = useRef(''),
+    listenRetry = useRef<ReturnType<typeof setTimeout> | null>(null),
     urls = useRef<string[]>([])
   draftRef.current = draft
   useEffect(() => {
@@ -86,18 +252,21 @@ export default function VoiceAITest() {
     return () => {
       alive.current = false
       epoch.current++
+      if (listenRetry.current) clearTimeout(listenRetry.current)
       recorder.current?.cancel()
       audioAbort.current?.abort()
       turnAbort.current?.abort()
       playback.current?.()
       rtcAbort.current?.abort()
       void rtc.current?.leave()
+      receiptAudio.current?.pause()
+      if (receiptUrl.current) URL.revokeObjectURL(receiptUrl.current)
       urls.current.forEach(URL.revokeObjectURL)
       if (active.current)
         void fetch('/app-api/voice/session/stop', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: active.current.sessionId }),
+          body: JSON.stringify({ sessionId: active.current.sessionId, preserveDraft: true }),
           keepalive: true,
         })
     }
@@ -106,20 +275,34 @@ export default function VoiceAITest() {
     if (!session) return
     const tick = setInterval(() => {
       setSeconds(Math.floor((performance.now() - began.current) / 1000))
-      if (Date.now() > Date.parse(session.expiresAt)) void end()
+      if (Date.now() > Date.parse(session.expiresAt)) void end(false)
     }, 1000)
     const poll = setInterval(() => {
       void shopAPI(`/app-api/voice/session/status?sessionId=${session.sessionId}`)
         .then((result) => {
           if (active.current?.sessionId !== session.sessionId) return
+          presentResult(result)
           setDraft(result.draft || null)
+          draftRef.current = result.draft || null
+          if (
+            embedded &&
+            result.draft?.resource === 'bills' &&
+            dismissedRevision.current !== result.draft.revision
+          ) {
+            if (!embedded) setReview(true)
+            setStatus(
+              result.draft.missing?.length
+                ? 'Filling the bill · clarification needed'
+                : 'Bill ready · waiting for confirmation',
+            )
+          }
           if (result.remoteFailure) setNotice(result.remoteFailure)
           if (
             result.expired ||
             result.status === 'stopped' ||
             ['STOPPED', 'FAILED'].includes(result.remoteStatus)
           )
-            void end()
+            void end(false)
         })
         .catch((e) => setError(e.message))
     }, 5000)
@@ -134,12 +317,38 @@ export default function VoiceAITest() {
       clearInterval(renew)
     }
   }, [session?.sessionId])
+  function presentResult(result: {
+    navigation?: VoiceNavigation | 'bills' | null
+    draft?: Draft | null
+    response?: string
+    lastResponse?: string | null
+  }) {
+    if (!embedded) return
+    const navigation = result.navigation
+    const key = typeof navigation === 'string' ? navigation : navigation?.requestId
+    if (navigation && key && key !== lastNavigation.current) {
+      lastNavigation.current = key
+      if (navigation === 'bills') onNavigateToBills?.()
+      else if (voiceScreens.includes(navigation.screen))
+        onNavigate?.(navigation.screen, navigation.id)
+    }
+    if (result.draft && result.draft.revision !== lastPresentedDraft.current) {
+      lastPresentedDraft.current = result.draft.revision
+      onNavigate?.('voice')
+    }
+    if (result.lastResponse && result.lastResponse !== lastServerResponse.current) {
+      lastServerResponse.current = result.lastResponse
+      setAssistantReply(result.lastResponse)
+    }
+  }
   async function refresh(initial = false) {
     setError('')
+    setUsageLimited(false)
     try {
       const result = await shopAPI('/app-api/voice/session/status')
       if (!alive.current) return
       setEngines(result.engines)
+      if (!active.current) setRecoverSessionId(result.activeSession?.sessionId || null)
       if (initial) {
         setSarvam(result.engines.sarvam.settings)
         setAgora(result.engines.agora.settings)
@@ -150,6 +359,7 @@ export default function VoiceAITest() {
     }
   }
   function append(role: Message['role'], content: string) {
+    if (alive.current && role === 'assistant') setAssistantReply(content)
     if (alive.current) setMessages((old) => [...old.slice(-29), { role, text: content }])
   }
   function pauseSamples() {
@@ -164,6 +374,7 @@ export default function VoiceAITest() {
     if (wasPlaying) setInterrupts((n) => n + 1)
   }
   async function speak(content: string, id: string, lifetime: number) {
+    if (mutedRef.current) return
     audioAbort.current?.abort()
     playback.current?.()
     const controller = new AbortController()
@@ -178,7 +389,7 @@ export default function VoiceAITest() {
       const result = await response.json()
       throw new Error(result.error?.message || 'Sarvam speech failed.')
     }
-    if (lifetime !== epoch.current || !alive.current) {
+    if (lifetime !== epoch.current || !alive.current || mutedRef.current) {
       await response.body?.cancel()
       return
     }
@@ -229,6 +440,7 @@ export default function VoiceAITest() {
         throw new Error(result.error?.message || 'The turn failed; draft preserved.')
       if (lifetime !== epoch.current || !alive.current) return
       append('assistant', result.response)
+      presentResult(result)
       setDraft(result.draft || null)
       setResponseTime(performance.now() - at)
       setStatus('Sarvam · ready for your next turn')
@@ -243,6 +455,42 @@ export default function VoiceAITest() {
       if ((e as Error).name !== 'AbortError' && lifetime === epoch.current) {
         setError((e as Error).message)
         setStatus('Turn failed · draft preserved')
+      }
+    }
+  }
+  async function sendLocalAgoraCommand(command: string, sessionId: string) {
+    const current = active.current
+    if (!current || current.sessionId !== sessionId) return
+    const lifetime = epoch.current
+    setError('')
+    append('user', command)
+    setStatus('Understanding your command locally')
+    try {
+      const result = await shopAPI('/app-api/voice/conversation/turn', {
+        sessionId,
+        turnId: crypto.randomUUID(),
+        text: command,
+      })
+      if (lifetime !== epoch.current || !alive.current || active.current?.sessionId !== sessionId)
+        return
+      append('assistant', result.response)
+      presentResult(result)
+      lastServerResponse.current = result.response
+      draftRef.current = result.draft || null
+      setDraft(result.draft || null)
+      if (result.draft?.resource === 'bills') {
+        if (!embedded) setReview(true)
+        setStatus(
+          result.draft.missing?.length
+            ? 'Filling the bill · clarification needed'
+            : 'Bill ready · waiting for confirmation',
+        )
+      } else setStatus('Local voice mode ready · listening')
+      setNotice('Local voice mode is ready. Shop actions use your authenticated local application.')
+    } catch (e) {
+      if (lifetime === epoch.current && alive.current) {
+        setError((e as Error).message)
+        setStatus('Local command failed · draft preserved')
       }
     }
   }
@@ -296,10 +544,20 @@ export default function VoiceAITest() {
             setRecording(false)
             setNotice(message)
             setStatus('Waiting for speech · tap Listen again')
+            if (
+              message.startsWith('No speech detected') &&
+              active.current?.engine === 'sarvam' &&
+              !mutedRef.current
+            ) {
+              if (listenRetry.current) clearTimeout(listenRetry.current)
+              listenRetry.current = setTimeout(() => {
+                if (alive.current) void listen()
+              }, 500)
+            }
           }
         },
       )
-      if (lifetime !== epoch.current || !alive.current) {
+      if (lifetime !== epoch.current || !alive.current || mutedRef.current || !active.current) {
         handle.cancel()
         return
       }
@@ -317,19 +575,31 @@ export default function VoiceAITest() {
       micPending.current = false
     }
   }
-  async function start(selected: VoiceEngine = engine, comparison?: string) {
+  async function start(selected: VoiceEngine = engine, comparison?: string, resumeId?: string) {
     if (busy || active.current || !engines) return
-    if (engines[selected].issues.length) {
+    if (embedded && draftRef.current && !session && !resumeId) {
+      setError('Finish or cancel the saved bill draft before starting another voice task.')
+      return
+    }
+    if (!resumeId && engines[selected].issues.length) {
       setError(engines[selected].issues.join(' '))
       return
     }
     pauseSamples()
     setBusy(true)
+    setCompleted(false)
+    setStatus('Connecting')
     setError('')
+    setUsageLimited(false)
     setNotice('')
     setMessages([])
+    setAssistantReply('')
+    lastNavigation.current = ''
+    lastPresentedDraft.current = 0
+    lastServerResponse.current = ''
+    lastAgentText.current = ''
     setTranscripts([])
-    setDraft(null)
+    if (!resumeId) setDraft(null)
     setAgent(false)
     setAudioReceived(false)
     setStartup(null)
@@ -342,27 +612,49 @@ export default function VoiceAITest() {
     setMuted(false)
     mutedRef.current = false
     seen.current.clear()
+    commandQueue.current = createVoiceCommandQueue()
     began.current = performance.now()
     const lifetime = ++epoch.current
     let created: Session | null = null
     try {
-      created = await shopAPI('/app-api/voice/session/start', {
-        engine: selected,
-        requestId: crypto.randomUUID(),
-        mode: comparison ? 'test' : mode,
-        language,
-        ...(comparison ? { testSentence: comparison } : {}),
-        ...(selected === 'sarvam'
-          ? {
-              asrProvider: 'sarvam',
-              asrModel: sarvam.asrModel,
-              asrLanguage: sarvam.language,
-              standaloneModel: sarvam.ttsModel,
-              standaloneVoice: sarvam.voice,
-            }
-          : { agoraVoice: agora.voice }),
-      })
+      created = resumeId
+        ? await shopAPI('/app-api/voice/session/resume', {
+            sessionId: resumeId,
+            mode: embedded ? 'shop' : mode,
+          })
+        : await shopAPI('/app-api/voice/session/start', {
+            engine: selected,
+            requestId: crypto.randomUUID(),
+            mode: comparison ? 'test' : mode,
+            language,
+            ...(comparison ? { testSentence: comparison } : {}),
+            ...(selected === 'sarvam'
+              ? {
+                  asrProvider: 'sarvam',
+                  asrModel: sarvam.asrModel,
+                  asrLanguage: sarvam.language,
+                  standaloneModel: sarvam.ttsModel,
+                  standaloneVoice: sarvam.voice,
+                }
+              : {}),
+          })
       if (!created) return
+      selected = created.engine
+      setRecoverSessionId(null)
+      setMode(created.mode)
+      if (created.language) setLanguage(created.language)
+      if (created.settings) {
+        if (created.engine === 'sarvam') setSarvam(created.settings as SarvamEngineSettings)
+        else setAgora(created.settings as AgoraEngineSettings)
+      }
+      if (resumeId) {
+        draftRef.current = created.draft || null
+        setDraft(created.draft || null)
+        if (created.lastResponse) append('assistant', created.lastResponse)
+        presentResult(created)
+      }
+      lastSessionId.current = created.sessionId
+      lastLocalUid.current = created.uid
       if (lifetime !== epoch.current || !alive.current) {
         await shopAPI('/app-api/voice/session/stop', { sessionId: created.sessionId })
         return
@@ -379,7 +671,8 @@ export default function VoiceAITest() {
           created as RTCSession,
           {
             state: (value) => {
-              if (canUpdate()) setStatus(value)
+              if (canUpdate())
+                setStatus(value === 'CONNECTED' ? 'Listening to your command' : value)
             },
             agent: (value) => {
               if (canUpdate()) setAgent(value)
@@ -394,6 +687,9 @@ export default function VoiceAITest() {
               if (!canUpdate()) return
               setAudioReceived(true)
               setFirstAudio((old) => old ?? performance.now() - began.current)
+            },
+            speaking: (value) => {
+              if (canUpdate()) setSpeaking(value)
             },
             interrupted: () => {
               if (canUpdate()) setInterrupts((n) => n + 1)
@@ -410,21 +706,70 @@ export default function VoiceAITest() {
             transcripts: (items) => {
               if (lifetime !== epoch.current) return
               setTranscripts(items)
+              const latest = [...items]
+                .reverse()
+                .find(
+                  (item) => String(item.uid) === String(created!.agentUid) && item.text.trim(),
+                )?.text
+              if (
+                latest &&
+                latest !== lastAgentText.current &&
+                (!created!.localToolFallback || !lastServerResponse.current)
+              ) {
+                lastAgentText.current = latest
+                setAssistantReply(latest)
+              }
               if (items.length)
                 setFirstTranscript((old) => old ?? performance.now() - began.current)
               for (const item of items) {
                 const key = `${item.uid}:${item.turn_id}`
                 if (item.status !== 1 || seen.current.has(key)) continue
                 seen.current.add(key)
-                if (item.uid === created!.uid && isExplicitConfirmation(item.text))
-                  void shopAPI(`/app-api/voice/session/status?sessionId=${created!.sessionId}`)
-                    .then((result) => {
-                      if (active.current?.sessionId === created!.sessionId && result.draft) {
-                        setDraft(result.draft)
-                        void confirm(item.text, undefined, result.draft)
-                      }
-                    })
-                    .catch((e) => setError(e.message))
+                if (String(item.uid) !== String(created!.uid) || mutedRef.current) continue
+                void commandQueue
+                  .current(async () => {
+                    if (!canUpdate() || active.current?.sessionId !== created!.sessionId) return
+                    setStatus('Understanding your command')
+                    if (
+                      embedded &&
+                      isExplicitCancellation(item.text) &&
+                      draftRef.current?.resource === 'bills'
+                    ) {
+                      await cancelBillingTask()
+                      return
+                    }
+                    const explicitConfirmation = isExplicitConfirmation(item.text)
+                    if (explicitConfirmation && draftRef.current) {
+                      await confirm(item.text, undefined, draftRef.current)
+                      return
+                    }
+                    if (created!.localToolFallback) {
+                      await sendLocalAgoraCommand(item.text, created!.sessionId)
+                      return
+                    }
+                    await shopAPI(`/app-api/voice/session/status?sessionId=${created!.sessionId}`)
+                      .then((result) => {
+                        if (active.current?.sessionId !== created!.sessionId) return
+                        presentResult(result)
+                        if (result.draft) {
+                          draftRef.current = result.draft
+                          setDraft(result.draft)
+                          if (embedded && result.draft.resource === 'bills') {
+                            setStatus(
+                              result.draft.missing?.length
+                                ? 'Filling the bill · clarification needed'
+                                : 'Waiting for confirmation',
+                            )
+                            if (!embedded && dismissedRevision.current !== result.draft.revision)
+                              setReview(true)
+                          }
+                        }
+                      })
+                      .catch((e) => setError(e.message))
+                  })
+                  .catch((failure) => {
+                    if (canUpdate()) setError((failure as Error).message)
+                  })
               }
             },
           },
@@ -443,12 +788,42 @@ export default function VoiceAITest() {
             : 'Microphone unavailable · typed commands remain available',
         )
       }
+      if (created.localToolFallback)
+        setNotice(
+          'Local voice mode is ready. Shop actions will use your authenticated local application.',
+        )
       setStartup(performance.now() - began.current)
     } catch (e) {
       if (lifetime !== epoch.current || !alive.current) return
-      setError((e as Error).message)
-      setStatus('Could not start')
-      if (created) {
+      const failure = e as Error & {
+        code?: string
+        details?: {
+          stage?: string
+          requestId?: string
+          httpStatus?: number
+          agoraCode?: string
+          sessionId?: string
+        }
+      }
+      const diagnostic = failure.details
+      if (failure.code === 'SESSION_ACTIVE' && diagnostic?.sessionId) {
+        setRecoverSessionId(diagnostic.sessionId)
+        setError('')
+        setStatus('Previous conversation found')
+        return
+      }
+      if (['SESSION_CLOSED', 'SESSION_EXPIRED', 'SESSION_NOT_FOUND'].includes(failure.code || ''))
+        setRecoverSessionId(null)
+      setUsageLimited(failure.code === 'USAGE_LIMIT')
+      setError(
+        `${failure.message}${!embedded && diagnostic?.stage ? ` (stage: ${diagnostic.stage}${diagnostic.httpStatus ? ` · HTTP ${diagnostic.httpStatus}` : ''}${diagnostic.requestId ? ` · request ${diagnostic.requestId}` : ''})` : ''}`,
+      )
+      setStatus(diagnostic?.stage ? `Could not start · ${diagnostic.stage}` : 'Could not start')
+      if (created && resumeId) {
+        active.current = null
+        setSession(null)
+        setRecoverSessionId(created.sessionId)
+      } else if (created) {
         try {
           await shopAPI('/app-api/voice/session/stop', { sessionId: created.sessionId })
           active.current = null
@@ -466,47 +841,217 @@ export default function VoiceAITest() {
       if (alive.current && lifetime === epoch.current) setBusy(false)
     }
   }
-  async function end(): Promise<boolean> {
-    const value = active.current
-    if (!value) return true
-    recorder.current?.cancel()
-    recorder.current = null
-    setRecording(false)
-    rtcAbort.current?.abort()
-    audioAbort.current?.abort()
-    turnAbort.current?.abort()
-    playback.current?.()
-    playing.current = false
-    mutedRef.current = true
+  async function closePreviousSession() {
+    const id = recoverSessionId
+    if (!id || busy || active.current) return
+    setBusy(true)
+    setError('')
     try {
-      await shopAPI('/app-api/voice/session/metrics', {
-        sessionId: value.sessionId,
-        startup,
-        firstTranscript,
-        firstAudio,
-        responseTime,
-        reconnects,
-        interrupts,
-      }).catch(() => {})
-      await shopAPI('/app-api/voice/session/stop', { sessionId: value.sessionId })
-    } catch (e) {
-      setError((e as Error).message)
-      setNotice(
-        'Engine was not switched because its previous session could not be stopped. Retry End session.',
+      const previous = await shopAPI(
+        `/app-api/voice/session/status?sessionId=${encodeURIComponent(id)}`,
       )
-      return false
+      if (['starting', 'STARTING'].includes(previous.status))
+        throw new Error('पिछली बातचीत अभी शुरू हो रही है। कुछ सेकंड बाद फिर कोशिश करें।')
+      await shopAPI('/app-api/voice/session/stop', { sessionId: id, preserveDraft: true })
+      if (!alive.current) return
+      lastSessionId.current = id
+      draftRef.current = previous.draft || null
+      setDraft(previous.draft || null)
+      setRecoverSessionId(null)
+      setStatus('Ready')
+      setNotice('पिछली बातचीत बंद कर दी गई है।')
+    } catch (failure) {
+      if (alive.current) setError((failure as Error).message)
+    } finally {
+      if (alive.current) setBusy(false)
     }
-    epoch.current++
-    await rtc.current?.leave()
-    rtc.current = null
-    active.current = null
-    setSession(null)
+  }
+  async function playMurfReceipt(sessionId: string, text: string) {
+    const lifetime = epoch.current
+    const response = await fetch('/app-api/voice/session/receipt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, text }),
+      cache: 'no-store',
+    })
+    if (!response.ok) {
+      const result = await response.json().catch(() => null)
+      throw new Error(result?.error?.message || 'Murf could not speak the final confirmation.')
+    }
+    const data = await response.blob()
+    if (
+      embedded &&
+      (mutedRef.current ||
+        !alive.current ||
+        lifetime !== epoch.current ||
+        active.current?.sessionId !== sessionId)
+    ) {
+      return
+    }
+    const url = URL.createObjectURL(data),
+      audio = new Audio(url)
+    receiptUrl.current = url
+    receiptAudio.current = audio
+    try {
+      await audio.play()
+      await new Promise<void>((resolve, reject) => {
+        audio.onended = () => resolve()
+        audio.onerror = () => reject(new Error('Final Murf audio playback failed.'))
+        audio.onpause = () => {
+          if (!audio.ended) reject(new Error('Final Murf audio playback was interrupted.'))
+        }
+      })
+    } finally {
+      audio.pause()
+      audio.src = ''
+      URL.revokeObjectURL(url)
+      receiptAudio.current = null
+      receiptUrl.current = null
+    }
+  }
+  async function finishBillingTask(text: string, billId?: string) {
+    if (finishing.current) return
+    finishing.current = true
+    const value = active.current
+    if (billId) pendingBillId.current = billId
+    setBusy(true)
+    setStatus(
+      billId ? 'Bill completed · speaking final confirmation' : 'Cancelled · speaking confirmation',
+    )
+    try {
+      mutedRef.current = true
+      setMuted(true)
+      await rtc.current?.mute(true).catch(() => {})
+      if (value?.engine === 'agora') {
+        setSpeaking(true)
+        try {
+          await playMurfReceipt(value.sessionId, text)
+        } finally {
+          setSpeaking(false)
+        }
+      }
+    } catch (error) {
+      setNotice(
+        `${billId ? 'Bill saved' : 'No bill was saved'}, but the final voice confirmation could not play. Disconnecting safely. ${(error as Error).message}`,
+      )
+    } finally {
+      const stopped = await end(true)
+      finishing.current = false
+      setBusy(false)
+      if (billId && !stopped)
+        setNotice(
+          'Bill saved. Your microphone is disconnected; retry End session to stop the Agora agent.',
+        )
+    }
+  }
+  async function cancelBillingTask() {
+    if (embedded) {
+      await cancelDraftTask()
+      return
+    }
+    const value = active.current
+    if (value && value.mode !== 'shop') return
+    draftRef.current = null
     setDraft(null)
-    setMicrophone('Stopped')
-    setAgent(false)
-    setStatus('Stopped')
-    setBusy(false)
-    return true
+    setReview(false)
+    if (value) await finishBillingTask('ठीक है! बिल कैंसिल कर दिया गया है।')
+    else if (lastSessionId.current) {
+      await shopAPI('/app-api/voice/session/stop', {
+        sessionId: lastSessionId.current,
+        preserveDraft: false,
+      }).catch(() => {})
+      setNotice('The unsaved bill draft was cancelled. No bill was saved.')
+      setStatus('Disconnected')
+    }
+  }
+  async function cancelDraftTask() {
+    const pending = draftRef.current
+    const id = active.current?.sessionId || lastSessionId.current
+    if (!pending || !id || confirming.current) return
+    try {
+      const result = await shopAPI(
+        '/app-api/voice/conversation/draft',
+        { sessionId: id, revision: pending.revision },
+        'DELETE',
+      )
+      draftRef.current = null
+      setDraft(null)
+      setReview(false)
+      append('assistant', result.message)
+      setStatus('अगला काम बताइए।')
+    } catch (failure) {
+      setError((failure as Error).message)
+    }
+  }
+  async function end(clearDraft = true): Promise<boolean> {
+    if (ending.current) return ending.current
+    const operation = (async () => {
+      const value = active.current
+      if (!value) return true
+      if (listenRetry.current) clearTimeout(listenRetry.current)
+      recorder.current?.cancel()
+      recorder.current = null
+      setRecording(false)
+      rtcAbort.current?.abort()
+      audioAbort.current?.abort()
+      turnAbort.current?.abort()
+      playback.current?.()
+      playing.current = false
+      setSpeaking(false)
+      mutedRef.current = true
+      receiptAudio.current?.pause()
+      await rtc.current?.leave()
+      rtc.current = null
+      let stopError: Error | null = null
+      try {
+        await shopAPI('/app-api/voice/session/metrics', {
+          sessionId: value.sessionId,
+          startup,
+          firstTranscript,
+          firstAudio,
+          responseTime,
+          reconnects,
+          interrupts,
+        }).catch(() => {})
+        await shopAPI('/app-api/voice/session/stop', {
+          sessionId: value.sessionId,
+          preserveDraft: !clearDraft,
+        })
+      } catch (error) {
+        stopError = error as Error
+      }
+      epoch.current++
+      setMicrophone('Stopped')
+      setAgent(false)
+      setSpeaking(false)
+      if (stopError) {
+        setError(stopError.message)
+        setNotice('Microphone disconnected. Agora stop is pending; retry End session.')
+        setStatus('Disconnected · Agora stop pending')
+        setBusy(false)
+        return false
+      }
+      active.current = null
+      setSession(null)
+      if (clearDraft) {
+        draftRef.current = null
+        setDraft(null)
+      }
+      if (clearDraft) setReview(false)
+      setStatus('Disconnected')
+      setBusy(false)
+      const completedBill = pendingBillId.current
+      pendingBillId.current = null
+      if (completedBill) setCompleted(true)
+      if (completedBill) onBill?.(completedBill)
+      return true
+    })()
+    ending.current = operation
+    try {
+      return await operation
+    } finally {
+      ending.current = null
+    }
   }
   async function switchEngine(next: VoiceEngine) {
     pauseSamples()
@@ -530,7 +1075,23 @@ export default function VoiceAITest() {
     latest = draftRef.current,
   ) {
     const value = active.current
-    if (!value || !latest || confirming.current) return
+    if (!value || !latest) {
+      if (edits) throw new Error('बातचीत बंद है। ड्राफ्ट रद्द करके नई बातचीत शुरू करें।')
+      return
+    }
+    if (confirming.current) return
+    if (latest.missing.length && edits === undefined) {
+      const message = incompleteDraftMessage(latest)
+      setError(message)
+      append('assistant', message)
+      if (value.engine === 'agora' && value.localToolFallback && !mutedRef.current) {
+        rtc.current?.stopPlayback()
+        void playMurfReceipt(value.sessionId, message).catch(() =>
+          setNotice('बिल की बाकी जानकारी ऊपर दी गई है। आवाज़ का जवाब नहीं चल पाया।'),
+        )
+      }
+      return
+    }
     if (value.mode === 'test') {
       setNotice('Test mode never saves shop records.')
       return
@@ -543,11 +1104,44 @@ export default function VoiceAITest() {
         confirmation,
         ...(edits ? { edits } : {}),
       })
+      draftRef.current = null
       setDraft(null)
       setReview(false)
       const receipt = result.message || 'आपका बदलाव सेव हो गया है।'
+      onRecordsChanged?.()
       append('assistant', receipt)
       setNotice(result.replayed ? 'Already saved; no duplicate was created.' : receipt)
+      if (result.resource === 'bills' && typeof result.recordId === 'string') {
+        if (embedded) {
+          onBill?.(result.recordId)
+          setStatus('बिल सेव हो गया। अगला काम बताइए।')
+          if (value.engine === 'agora' && !mutedRef.current) {
+            rtc.current?.stopPlayback()
+            void playMurfReceipt(value.sessionId, receipt).catch(() =>
+              setNotice('बिल सेव हो गया। आवाज़ का जवाब नहीं चल पाया।'),
+            )
+          } else if (value.engine === 'sarvam')
+            void speak(receipt, value.sessionId, epoch.current).catch(() => {})
+          return
+        }
+        const total = Number.isFinite(Number(result.total))
+          ? Number(result.total)
+          : ((latest.data.items || []) as Array<{ quantity: number; unitPrice: number }>).reduce(
+              (sum, item) => sum + Number(item.quantity || 0) * Number(item.unitPrice || 0),
+              0,
+            ) - Number(latest.data.discount || 0)
+        const customerName = String(result.customerName || latest.data.customerName || 'आपका')
+        const finalReceipt = `हो गया! ${customerName} का बिल सफलतापूर्वक बन गया है। कुल राशि ${money(Math.max(0, total))} है।`
+        append('assistant', finalReceipt)
+        if (value.engine === 'agora') await finishBillingTask(finalReceipt, result.recordId)
+        else {
+          onBill?.(result.recordId)
+          void speak(receipt, value.sessionId, epoch.current).catch(() =>
+            setNotice('Saved. The text receipt is ready; speech playback failed.'),
+          )
+        }
+        return
+      }
       if (value.engine === 'sarvam')
         void speak(receipt, value.sessionId, epoch.current).catch(() =>
           setNotice('Saved. The text receipt is ready; speech playback failed.'),
@@ -557,18 +1151,29 @@ export default function VoiceAITest() {
       if (edits) throw e
     } finally {
       confirming.current = false
+      if (active.current?.engine === 'sarvam' && !mutedRef.current) void listen()
     }
   }
   async function toggleMute() {
     const value = !muted
-    setMuted(value)
-    mutedRef.current = value
-    await rtc.current?.mute(value)
-    if (value) {
-      recorder.current?.cancel()
-      recorder.current = null
-      setRecording(false)
-    } else await listen()
+    try {
+      await rtc.current?.mute(value)
+      setMuted(value)
+      mutedRef.current = value
+      if (value) {
+        interrupt()
+        receiptAudio.current?.pause()
+        if (listenRetry.current) clearTimeout(listenRetry.current)
+        recorder.current?.cancel()
+        recorder.current = null
+        setRecording(false)
+      } else {
+        rtc.current?.resumePlayback()
+        if (active.current?.engine === 'sarvam') await listen()
+      }
+    } catch {
+      setError('माइक की स्थिति नहीं बदल पाई। फिर कोशिश करें।')
+    }
   }
   async function sampleSarvam() {
     if (!engines || engines.sarvam.ttsIssues.length || active.current) return
@@ -610,31 +1215,428 @@ export default function VoiceAITest() {
     }
   }
   const issues = engines?.[engine].issues || []
-  return (
-    <div className="app-shell">
-      <div className="app">
-        <header className="topbar">
-          <div className="header-title">
-            <a href="/" className="icon-btn" aria-label="Back to shop">
-              <Icon name="back" />
-            </a>
-            <div>
-              <h1>Voice AI Test</h1>
-              <p>Two independent engines · one shop assistant</p>
+  const avatarState: AvatarState = error
+    ? 'error'
+    : session && muted
+      ? 'idle'
+      : completed
+        ? 'completed'
+        : speaking
+          ? 'speaking'
+          : busy
+            ? 'thinking'
+            : session
+              ? 'listening'
+              : 'idle'
+  const localUid = session?.uid || lastLocalUid.current
+  const panelContent = conversationPanels(transcripts, localUid, messages)
+  const shopkeeperTranscripts = panelContent.users
+  const latestAgentTranscript = [...transcripts]
+    .reverse()
+    .find((item) => item.uid !== localUid && item.status === 1)?.text
+  const latestAssistantMessage = [...messages]
+    .reverse()
+    .find((message) => message.role === 'assistant')?.text
+  if (embedded && !visible) {
+    if (!session && !busy) return null
+    return (
+      <aside
+        className="fixed inset-x-3 bottom-24 z-40 mx-auto flex max-w-lg items-center gap-3 rounded-2xl border border-green-200 bg-white p-3 shadow-xl"
+        aria-label="Ongoing shop conversation"
+      >
+        <button
+          type="button"
+          className="min-w-0 flex-1 text-left"
+          onClick={() => onNavigate?.('voice')}
+        >
+          <b className="block text-sm text-green-800">
+            {muted ? 'माइक बंद है' : session ? 'बातचीत जारी है' : 'आपका ड्राफ्ट तैयार है'}
+          </b>
+          <span className="block truncate text-xs text-slate-500">
+            {error || assistantReply || 'दुकान साथी खोलें'}
+          </span>
+        </button>
+        {session && (
+          <button
+            type="button"
+            className="min-h-11 rounded-xl border px-3 text-xs font-bold"
+            onClick={() => void toggleMute()}
+            disabled={busy}
+            aria-label={muted ? 'Unmute conversation' : 'Mute conversation'}
+          >
+            {muted ? 'माइक चालू' : 'म्यूट'}
+          </button>
+        )}
+        <button
+          type="button"
+          className="size-11 rounded-full text-xl text-red-600"
+          onClick={() => void end(false)}
+          disabled={busy || !session}
+          aria-label="Close conversation"
+        >
+          ×
+        </button>
+      </aside>
+    )
+  }
+  if (embedded) {
+    const dictating = inputMode === 'dictation'
+    const displayedDraft = dictating ? dictationDraft : draft
+    const dictationPanels = conversationPanels([], undefined, dictationMessages)
+    return (
+      <main className="voice-reference-screen">
+        <div
+          className="mx-auto mb-4 flex max-w-lg justify-center gap-2"
+          role="group"
+          aria-label="Voice input mode"
+        >
+          {(['live', 'dictation'] as const).map((value) => (
+            <button
+              type="button"
+              key={value}
+              aria-pressed={inputMode === value}
+              disabled={busy || dictationBusy || (value !== inputMode && Boolean(session))}
+              onClick={() => setInputMode(value)}
+              className={`rounded-full border px-4 py-2 text-sm disabled:opacity-50 ${inputMode === value ? 'border-green-700 bg-green-50 text-green-800' : 'border-slate-200 bg-white text-slate-600'}`}
+            >
+              {value === 'live' ? 'Live AI Voice' : 'Voice Dictation'}
+            </button>
+          ))}
+        </div>
+        {session && (
+          <p className="mb-3 text-center text-xs text-slate-500">
+            Close the live conversation to switch input modes.
+          </p>
+        )}
+        <div className="voice-reference-grid">
+          <section className="voice-assistant-column" aria-label="Dukaan AI voice assistant">
+            <div className="voice-avatar-stage">
+              <AIAvatar state={dictating ? (dictationBusy ? 'thinking' : 'idle') : avatarState} />
+              <h2>
+                {language === 'hi'
+                  ? 'नमस्ते! आज किसका बिल बनाना है?'
+                  : language === 'hinglish'
+                    ? 'Namaste! Aaj kiska bill banana hai?'
+                    : 'Hello! Who are we making a bill for today?'}
+              </h2>
             </div>
-          </div>
-          <span className="ai-badge">{mode === 'test' ? 'Test mode' : 'Shop assistant'}</span>
-        </header>
-        <main className="content space-y-5">
-          <section className="rounded-3xl border border-green-100 bg-[#f0faf4] p-5">
-            <h2 className="text-lg font-extrabold">Aap boliye. Dukaan AI sune.</h2>
-            <p className="mt-2 text-xs leading-6 text-[var(--muted)]">
-              Sarvam AI uses only Sarvam. Agora uses its own managed voice agent. Test mode never
-              saves shop records.
-            </p>
+            <LiveTranscript
+              items={dictating ? dictationPanels.users : shopkeeperTranscripts}
+              inputMode={dictating ? 'dictation' : 'live'}
+              localUid={localUid}
+              listening={!dictating && Boolean(session && !muted)}
+              paused={!dictating && muted}
+              compact
+            />
+            <AIResponse
+              response={
+                dictating
+                  ? dictationPanels.response
+                  : assistantReply ||
+                    panelContent.response ||
+                    latestAgentTranscript ||
+                    latestAssistantMessage
+              }
+              language={language}
+              simple
+            />
           </section>
-          <ErrorBox error={error} retry={() => void refresh()} />
-          {notice && (
+          {!dictating && draft && (draft.resource !== 'bills' || draft.operation === 'update') ? (
+            <aside className="voice-bill-panel" aria-label="Review shop changes">
+              <div className="mb-4 flex items-center justify-between gap-3">
+                <h2 className="font-bold">
+                  {
+                    {
+                      customers: 'ग्राहक की जानकारी',
+                      products: 'सामान की जानकारी',
+                      expenses: 'खर्च दर्ज करें',
+                      payments: 'भुगतान दर्ज करें',
+                      'inventory-movements': 'स्टॉक में बदलाव',
+                      bills: 'बिल की जानकारी बदलें',
+                    }[draft.resource]
+                  }
+                </h2>
+                <button
+                  type="button"
+                  className="min-h-10 px-2 text-xs text-red-600"
+                  onClick={() => void cancelDraftTask()}
+                >
+                  ड्राफ्ट रद्द करें
+                </button>
+              </div>
+              <p className="mb-4 text-xs text-slate-600">{draft.summary}</p>
+              <DraftReview
+                draft={draft}
+                test={mode === 'test'}
+                disabled={!session}
+                onConfirm={(edits) => confirm('हाँ', edits, draft)}
+              />
+            </aside>
+          ) : (
+            <VoiceBillPanel
+              draft={displayedDraft}
+              sessionId={dictating ? dictationId : session?.sessionId}
+              active={!dictating && Boolean(session)}
+              busy={dictating ? dictationBusy : busy}
+              canSave={dictating ? Boolean(dictationId) : Boolean(session)}
+              onCancel={() => void (dictating ? cancelDictation() : cancelDraftTask())}
+              onSave={async (values) => {
+                if (dictating) {
+                  await saveDictation(values)
+                  return
+                }
+                if (!draft) return
+                await confirm('हाँ', values as unknown as Record<string, unknown>, draft)
+              }}
+            />
+          )}
+          <section
+            className={dictating ? 'col-span-full min-w-0' : 'voice-control-dock col-span-full'}
+            aria-label="Voice controls"
+          >
+            {dictating ? (
+              <form
+                className="mx-auto w-full max-w-xl space-y-3 rounded-2xl border border-slate-200 bg-white p-4"
+                aria-label="Voice dictation command"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void processDictation()
+                }}
+              >
+                <label
+                  className="block text-sm font-semibold text-slate-700"
+                  htmlFor="dictation-command"
+                >
+                  Billing command
+                </label>
+                <p id="dictation-help" className="text-xs leading-relaxed text-slate-500">
+                  Focus this field, then use the official Wispr Flow keyboard, bubble or desktop
+                  shortcut. You can also type or paste. Dictation runs in the external app; Dukaan
+                  processes only the text you submit.
+                </p>
+                <textarea
+                  id="dictation-command"
+                  value={dictationText}
+                  maxLength={2000}
+                  rows={4}
+                  aria-describedby="dictation-help"
+                  className={input}
+                  disabled={dictationBusy}
+                  placeholder="Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo."
+                  onChange={(event) => setDictationText(event.target.value)}
+                />
+                <p className="text-xs text-slate-500">
+                  Hindi · Hinglish · English. Review the draft and press Save to confirm.
+                </p>
+                <ErrorBox error={dictationError} />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    className={secondaryButton}
+                    disabled={dictationBusy || !dictationText}
+                    onClick={() => setDictationText('')}
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="submit"
+                    className={button}
+                    disabled={dictationBusy || !dictationText.trim()}
+                  >
+                    {dictationBusy ? 'Processing…' : 'Process command'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                {!session && recoverSessionId && (
+                  <SessionRecoveryNotice
+                    busy={busy}
+                    onReconnect={() => void start(engine, undefined, recoverSessionId)}
+                    onClose={() => void closePreviousSession()}
+                  />
+                )}
+                {error && (
+                  <div className="voice-error-message max-w-xl" role="alert">
+                    <span>
+                      {usageLimited && <b className="mb-1 block">Subscription allowance reached</b>}
+                      {error}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={usageLimited ? () => setPlanOpen(true) : () => void refresh()}
+                    >
+                      {usageLimited ? 'View plan' : 'Retry'}
+                    </button>
+                  </div>
+                )}
+                {issues.length > 0 && (
+                  <div className="voice-setup-message">
+                    <span>Voice assistant setup needs attention.</span>
+                    <a href="/superadmin" target="_blank" rel="noreferrer">
+                      Ask administrator
+                    </a>
+                    <button type="button" onClick={() => void refresh()}>
+                      Refresh
+                    </button>
+                  </div>
+                )}
+                <div className="voice-control-row">
+                  <button
+                    type="button"
+                    className="grid size-11 place-items-center rounded-full border border-white bg-white text-slate-600 shadow-md disabled:opacity-40"
+                    aria-label="Type a bill manually"
+                    title={
+                      session || draft
+                        ? 'Finish the current voice task first'
+                        : 'Type a bill manually'
+                    }
+                    onClick={() => setManualBill(true)}
+                    disabled={busy || Boolean(session) || Boolean(draft)}
+                  >
+                    <svg
+                      width="21"
+                      height="21"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      aria-hidden="true"
+                    >
+                      <rect x="2" y="5" width="20" height="14" rx="3" />
+                      <path d="M5 9h2m3 0h1m3 0h1m3 0h1M5 12h2m3 0h1m3 0h1m3 0h1M7 15h10" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className={`voice-microphone ${session && !muted ? 'is-active' : ''} ${avatarState === 'listening' ? 'is-listening' : ''}`}
+                    disabled={
+                      busy ||
+                      (!session &&
+                        (!engines || (!recoverSessionId && (issues.length > 0 || usageLimited))))
+                    }
+                    onClick={
+                      session
+                        ? () => void toggleMute()
+                        : () => void start(engine, undefined, recoverSessionId || undefined)
+                    }
+                    aria-label={
+                      session
+                        ? muted
+                          ? 'Unmute conversation'
+                          : 'Mute conversation'
+                        : 'Start voice assistant'
+                    }
+                    aria-pressed={Boolean(session && !muted)}
+                  >
+                    <Icon name={muted ? 'pause' : 'mic'} size={28} />
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-cancel-button"
+                    aria-label="Close conversation"
+                    title="Close conversation"
+                    onClick={() => void end(false)}
+                    disabled={busy || !session}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="sr-only" role="status">
+                  {busy
+                    ? 'Connecting…'
+                    : session
+                      ? muted
+                        ? 'Microphone paused'
+                        : status
+                      : completed
+                        ? 'Bill completed'
+                        : engines
+                          ? 'Ready'
+                          : 'Connecting to your shop…'}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+        {manualBill && (
+          <Modal title="बिल बनाना" close={() => setManualBill(false)}>
+            <BillEditor
+              onSaved={(id) => {
+                setManualBill(false)
+                onBill?.(id)
+              }}
+            />
+          </Modal>
+        )}
+        {planOpen && (
+          <Modal
+            title="Your plan and usage"
+            close={() => {
+              setPlanOpen(false)
+              void refresh()
+            }}
+          >
+            <ShopAccount />
+          </Modal>
+        )}
+      </main>
+    )
+  }
+  return (
+    <div className={embedded ? 'voice-live-embedded' : 'app-shell'}>
+      <div className={embedded ? 'voice-live-inner' : 'app'}>
+        {!embedded && (
+          <header className="topbar">
+            <div className="header-title">
+              <a href="/" className="icon-btn" aria-label="Back to shop">
+                <Icon name="back" />
+              </a>
+              <div>
+                <h1>Voice AI Test</h1>
+                <p>Two independent engines · one shop assistant</p>
+              </div>
+            </div>
+            <span className="ai-badge">{mode === 'test' ? 'Test mode' : 'Shop assistant'}</span>
+          </header>
+        )}
+        <main className={embedded ? 'content voice-live-content space-y-4' : 'content space-y-5'}>
+          {embedded && (
+            <section className="voice-assistant-card" aria-label="Dukaan AI voice assistant">
+              <AIAvatar state={avatarState} />
+              <div className="voice-assistant-copy">
+                <span>{session ? 'YOUR SHOP ASSISTANT' : 'DUKAAN DOST AI'}</span>
+                <h2>
+                  {speaking
+                    ? 'Dukaan AI aapko jawab de raha hai'
+                    : completed
+                      ? 'Bill save ho gaya.'
+                      : session
+                        ? 'Aap boliye. Main sun raha hoon.'
+                        : 'Aap boliye. Dukaan AI sune.'}
+                </h2>
+                <p>Hindi · Hinglish · English</p>
+              </div>
+            </section>
+          )}
+          {!embedded && (
+            <section className="rounded-3xl border border-green-100 bg-[#f0faf4] p-5">
+              <h2 className="text-lg font-extrabold">Aap boliye. Dukaan AI sune.</h2>
+              <p className="mt-2 text-xs leading-6 text-[var(--muted)]">
+                Sarvam and Agora use independent voice pipelines. Test mode never saves shop
+                records.
+              </p>
+            </section>
+          )}
+          {!embedded && <ErrorBox error={error} retry={() => void refresh()} />}
+          {!embedded && !session && recoverSessionId && (
+            <SessionRecoveryNotice
+              busy={busy}
+              onReconnect={() => void start(engine, undefined, recoverSessionId)}
+              onClose={() => void closePreviousSession()}
+            />
+          )}
+          {notice && !embedded && (
             <p role="status" className="rounded-xl border bg-white p-4 text-xs leading-6">
               {notice}
             </p>
@@ -648,38 +1650,44 @@ export default function VoiceAITest() {
             </p>
           ) : (
             <>
-              <section className="rounded-2xl border bg-white p-5">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {(['sarvam', 'agora'] as const).map((value) => (
-                    <button
-                      key={value}
-                      disabled={busy}
-                      onClick={() => void switchEngine(value)}
-                      aria-pressed={engine === value}
-                      className={`rounded-2xl border p-4 text-left ${engine === value ? 'border-green-600 bg-green-50' : 'border-zinc-200'}`}
-                    >
-                      <b>{value === 'sarvam' ? 'Sarvam AI' : 'Agora'}</b>
-                      <small className="mt-1 block text-[var(--muted)]">
-                        {value === 'sarvam'
-                          ? 'Saaras → Sarvam LLM → Bulbul'
-                          : 'Managed Deepgram → OpenAI → OpenAI TTS'}
-                      </small>
-                    </button>
-                  ))}
-                </div>
-                <p className="mt-3 text-xs text-zinc-500">
-                  Switching safely ends the previous session. Conversations and credentials are
-                  never transferred.
-                </p>
-              </section>
+              {!embedded && (
+                <section className="rounded-2xl border bg-white p-5">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {(['sarvam', 'agora'] as const).map((value) => (
+                      <button
+                        key={value}
+                        disabled={busy}
+                        onClick={() => void switchEngine(value)}
+                        aria-pressed={engine === value}
+                        className={`rounded-2xl border p-4 text-left ${engine === value ? 'border-green-600 bg-green-50' : 'border-zinc-200'}`}
+                      >
+                        <b>{value === 'sarvam' ? 'Sarvam AI' : 'Agora'}</b>
+                        <small className="mt-1 block text-[var(--muted)]">
+                          {value === 'sarvam'
+                            ? 'Saaras → Sarvam LLM → Bulbul'
+                            : 'Agora ARES → managed LLM → configured TTS'}
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                  <p className="mt-3 text-xs text-zinc-500">
+                    Switching safely ends the previous session. Conversations and credentials are
+                    never transferred.
+                  </p>
+                </section>
+              )}
               {issues.length > 0 && (
                 <section className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-xs leading-6 text-amber-900">
-                  <b>Complete {engine} setup</b>
-                  <ul className="list-disc pl-5">
-                    {issues.map((issue) => (
-                      <li key={issue}>{issue}</li>
-                    ))}
-                  </ul>
+                  <b>
+                    {embedded ? 'Voice assistant is not ready yet' : `Complete ${engine} setup`}
+                  </b>
+                  {!embedded && (
+                    <ul className="list-disc pl-5">
+                      {issues.map((issue) => (
+                        <li key={issue}>{issue}</li>
+                      ))}
+                    </ul>
+                  )}
                   <a
                     href="/superadmin"
                     target="_blank"
@@ -693,350 +1701,475 @@ export default function VoiceAITest() {
                   </button>
                 </section>
               )}
-              <fieldset
-                disabled={busy || Boolean(session)}
-                className="grid gap-4 rounded-2xl border bg-white p-5 sm:grid-cols-2"
-              >
-                <Field label="Conversation mode">
-                  <select
-                    className={input}
-                    value={mode}
-                    onChange={(e) => setMode(e.target.value as typeof mode)}
-                  >
-                    <option value="test">Voice test · no business writes</option>
-                    <option value="shop">Shop assistant · review before saving</option>
-                  </select>
-                </Field>
-                <Field label="Conversation language">
-                  <select
-                    className={input}
-                    value={language}
-                    onChange={(e) => setLanguage(e.target.value as typeof language)}
-                  >
-                    <option value="hi">Hindi</option>
-                    <option value="hinglish">Hinglish</option>
-                    <option value="en">English</option>
-                  </select>
-                </Field>
-                {engine === 'sarvam' ? (
-                  <>
-                    <Field label="Sarvam ASR">
-                      <select
-                        className={input}
-                        value={sarvam.asrModel}
-                        onChange={(e) =>
-                          setSarvam({
-                            ...sarvam,
-                            asrModel: e.target.value as typeof sarvam.asrModel,
-                          })
-                        }
-                      >
-                        <option>saaras:v4</option>
-                        <option>saaras:v3</option>
-                      </select>
-                    </Field>
-                    <Field label="Sarvam recognition language">
-                      <select
-                        className={input}
-                        value={sarvam.language}
-                        onChange={(e) =>
-                          setSarvam({
-                            ...sarvam,
-                            language: e.target.value as typeof sarvam.language,
-                          })
-                        }
-                      >
-                        <option>hi-IN</option>
-                        <option>en-IN</option>
-                        <option value="unknown">Automatic detection</option>
-                      </select>
-                    </Field>
-                    <Field label="Sarvam TTS model">
-                      <select
-                        className={input}
-                        value={sarvam.ttsModel}
-                        onChange={(e) =>
-                          setSarvam({
-                            ...sarvam,
-                            ttsModel: e.target.value as typeof sarvam.ttsModel,
-                            voice:
-                              e.target.value === 'bulbul:v3' ? 'shubh' : 'shubh_enhi_companion',
-                          })
-                        }
-                      >
-                        <option>bulbul:v3</option>
-                        <option>bulbul:v4-flash</option>
-                      </select>
-                    </Field>
-                    <Field label="Sarvam Hindi voice">
-                      <select
-                        className={input}
-                        value={sarvam.voice}
-                        onChange={(e) => setSarvam({ ...sarvam, voice: e.target.value })}
-                      >
-                        {(sarvam.ttsModel === 'bulbul:v3' ? v3Voices : v4Voices).map((value) => (
-                          <option key={value}>{value}</option>
-                        ))}
-                      </select>
-                    </Field>
-                    <p className="text-xs text-zinc-500 sm:col-span-2">
-                      LLM: {sarvam.llmModel}. Audio uses Sarvam HTTP streaming with buffered
-                      playback where progressive MP3 is unavailable.
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <Field label="Agora voice">
-                      <select
-                        className={input}
-                        value={agora.voice}
-                        onChange={(e) =>
-                          setAgora({ ...agora, voice: e.target.value as typeof agora.voice })
-                        }
-                      >
-                        {agoraVoices.map((value) => (
-                          <option key={value}>{value}</option>
-                        ))}
-                      </select>
-                    </Field>
-                    <p className="text-xs leading-6 text-zinc-500">
-                      {agora.asrModel} · {agora.llmModel} · {agora.ttsModel}. These managed stages
-                      use Agora account credits and no Sarvam key.
-                    </p>
-                  </>
-                )}
-              </fieldset>
-              <section className="space-y-4 rounded-2xl border bg-white p-5">
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    className={button}
-                    disabled={busy || Boolean(session) || issues.length > 0}
-                    onClick={() => void start()}
-                  >
-                    <Icon name="mic" size={18} />
-                    {busy ? 'Please wait…' : 'Start conversation'}
-                  </button>
-                  <button
-                    className={secondaryButton}
-                    disabled={!session}
-                    onClick={() => void end()}
-                  >
-                    End session
-                  </button>
-                  <button
-                    className={secondaryButton}
-                    disabled={!session || busy}
-                    onClick={() => void toggleMute()}
-                  >
-                    {muted ? 'Unmute' : 'Mute'}
-                  </button>
-                  <button className={secondaryButton} disabled={!session} onClick={interrupt}>
-                    Stop local audio
-                  </button>
-                  {engine === 'agora' && (
-                    <button
-                      className={secondaryButton}
-                      disabled={!session}
-                      onClick={() => rtc.current?.resumePlayback()}
-                    >
-                      Resume speaker
-                    </button>
-                  )}
-                  {engine === 'sarvam' && (
-                    <button
-                      className={secondaryButton}
-                      disabled={!session || muted}
-                      onClick={() => (recording ? recorder.current?.stop() : void listen())}
-                    >
-                      {recording ? 'Finish speaking' : 'Listen again'}
-                    </button>
-                  )}
-                </div>
-                <p role="status" className="text-sm font-bold">
-                  {status}
-                </p>
-                <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-                  {[
-                    ['Engine', session?.engine || engine],
-                    ['Microphone', recording ? 'Recording' : microphone],
-                    ['Agent joined', agent ? 'Observed' : 'Not observed'],
-                    ['Audio received', audioReceived ? 'Observed' : 'Not observed'],
-                    ['Startup', ms(startup)],
-                    ['First transcript', ms(firstTranscript)],
-                    ['First audio', ms(firstAudio)],
-                    ['Last response', ms(responseTime)],
-                    ['Duration', `${seconds}s`],
-                    ['Interruptions', String(interrupts)],
-                    ['Reconnects', String(reconnects)],
-                  ].map(([label, value]) => (
-                    <div className="rounded-xl bg-zinc-50 p-3" key={label}>
-                      <small className="text-zinc-500">{label}</small>
-                      <b className="mt-1 block">{value}</b>
-                    </div>
-                  ))}
-                </div>
-                <p className="text-[10px] leading-5 text-zinc-500">
-                  Timings are observed in this browser. Account access and agent status alone do not
-                  prove audible playback. Stop local audio does not cancel the remote Agora turn.
-                </p>
-              </section>
-              <section className="rounded-2xl border bg-white p-5">
-                <h2 className="font-extrabold">Conversation</h2>
-                <div aria-live="polite" className="mt-3 max-h-80 space-y-3 overflow-y-auto">
-                  {messages.length === 0 && transcripts.length === 0 && (
-                    <p className="text-xs text-zinc-500">
-                      Your real transcripts and replies appear here.
-                    </p>
-                  )}
-                  {messages.map((message, i) => (
-                    <p
-                      key={i}
-                      className={`rounded-xl p-3 text-sm ${message.role === 'user' ? 'bg-zinc-50' : 'bg-green-50'}`}
-                    >
-                      <b className="mb-1 block text-[10px]">
-                        {message.role === 'user'
-                          ? 'You'
-                          : engine === 'sarvam'
-                            ? 'Sarvam AI'
-                            : 'Agora'}
-                      </b>
-                      {message.text}
-                    </p>
-                  ))}
-                  {transcripts.map((item) => (
-                    <p
-                      key={`${item.uid}:${item.turn_id}`}
-                      className="rounded-xl bg-zinc-50 p-3 text-sm"
-                    >
-                      <b className="block text-[10px]">
-                        {item.uid === session?.uid ? 'You' : 'Agora'} ·{' '}
-                        {item.status === 1 ? 'final' : 'interim'}
-                      </b>
-                      {item.text}
-                    </p>
-                  ))}
-                </div>
-                {engine === 'sarvam' ? (
-                  <form
-                    className="mt-4 flex gap-2"
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      const command = text
-                      setText('')
-                      void send(command)
-                    }}
-                  >
-                    <input
-                      className={input}
-                      aria-label="Type a Sarvam command"
-                      placeholder="आज की बिक्री बताइए"
-                      disabled={!session}
-                      value={text}
-                      onChange={(e) => setText(e.target.value)}
-                      maxLength={2000}
-                    />
-                    <button className={button} disabled={!session || !text.trim()}>
-                      Send
-                    </button>
-                  </form>
-                ) : (
-                  <p className="mt-3 text-xs text-zinc-500">
-                    Speak through Agora RTC. Typed Sarvam interpretation is never used for this
-                    engine.
-                  </p>
-                )}
-                {draft && (
-                  <div className="mt-4 rounded-xl border border-green-200 p-4">
-                    <b>Draft ready for review</b>
-                    <p className="mt-1 text-xs">
-                      {session?.mode === 'test'
-                        ? 'Test only · saving is disabled.'
-                        : 'Review the actual items and amounts before confirming.'}
-                    </p>
-                    <button className={`${secondaryButton} mt-3`} onClick={() => setReview(true)}>
-                      Review draft
-                    </button>
-                  </div>
-                )}
-              </section>
-              <section className="rounded-2xl border bg-white p-5">
-                <h2 className="font-extrabold">Hindi engine comparison</h2>
-                <p className="mt-1 text-xs leading-6 text-zinc-500">
-                  Use the same sentence to compare accent, rupees, clarity and response speed. Only
-                  real provider audio is played.
-                </p>
-                <select
-                  className={`${input} mt-3`}
-                  aria-label="Comparison sentence"
-                  disabled={Boolean(session)}
-                  value={sentence}
-                  onChange={(e) => setSentence(e.target.value)}
+              {!embedded && (
+                <fieldset
+                  disabled={busy || Boolean(session)}
+                  className="grid gap-4 rounded-2xl border bg-white p-5 sm:grid-cols-2"
                 >
-                  {comparisonSentences.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-                <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                  <div className="rounded-2xl border border-green-100 bg-green-50/50 p-4">
-                    <h3 className="font-bold">Sarvam AI sample</h3>
-                    <p className="my-2 text-xs">
-                      {sarvam.ttsModel} · {sarvam.voice}
-                    </p>
+                  {!embedded && (
+                    <Field label="Conversation mode">
+                      <select
+                        className={input}
+                        value={mode}
+                        onChange={(e) => setMode(e.target.value as typeof mode)}
+                      >
+                        <option value="test">Voice test · no business writes</option>
+                        <option value="shop">Shop assistant · review before saving</option>
+                      </select>
+                    </Field>
+                  )}
+                  <Field label="Conversation language">
+                    <select
+                      className={input}
+                      value={language}
+                      onChange={(e) => setLanguage(e.target.value as typeof language)}
+                    >
+                      <option value="hi">Hindi</option>
+                      <option value="hinglish">Hinglish</option>
+                      <option value="en">English</option>
+                    </select>
+                  </Field>
+                  {engine === 'sarvam' ? (
+                    <>
+                      <Field label="Sarvam ASR">
+                        <select
+                          className={input}
+                          value={sarvam.asrModel}
+                          onChange={(e) =>
+                            setSarvam({
+                              ...sarvam,
+                              asrModel: e.target.value as typeof sarvam.asrModel,
+                            })
+                          }
+                        >
+                          <option>saaras:v4</option>
+                          <option>saaras:v3</option>
+                        </select>
+                      </Field>
+                      <Field label="Sarvam recognition language">
+                        <select
+                          className={input}
+                          value={sarvam.language}
+                          onChange={(e) =>
+                            setSarvam({
+                              ...sarvam,
+                              language: e.target.value as typeof sarvam.language,
+                            })
+                          }
+                        >
+                          <option>hi-IN</option>
+                          <option>en-IN</option>
+                          <option value="unknown">Automatic detection</option>
+                        </select>
+                      </Field>
+                      <Field label="Sarvam TTS model">
+                        <select
+                          className={input}
+                          value={sarvam.ttsModel}
+                          onChange={(e) =>
+                            setSarvam({
+                              ...sarvam,
+                              ttsModel: e.target.value as typeof sarvam.ttsModel,
+                              voice:
+                                e.target.value === 'bulbul:v3' ? 'shubh' : 'shubh_enhi_companion',
+                            })
+                          }
+                        >
+                          <option>bulbul:v3</option>
+                          <option>bulbul:v4-flash</option>
+                        </select>
+                      </Field>
+                      <Field label="Sarvam Hindi voice">
+                        <select
+                          className={input}
+                          value={sarvam.voice}
+                          onChange={(e) => setSarvam({ ...sarvam, voice: e.target.value })}
+                        >
+                          {(sarvam.ttsModel === 'bulbul:v3' ? v3Voices : v4Voices).map((value) => (
+                            <option key={value}>{value}</option>
+                          ))}
+                        </select>
+                      </Field>
+                      <p className="text-xs text-zinc-500 sm:col-span-2">
+                        LLM: {sarvam.llmModel}. Audio uses Sarvam HTTP streaming with buffered
+                        playback where progressive MP3 is unavailable.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-xs leading-6 text-zinc-500">
+                        Agora ARES · {agora.llmModel} · Murf {agora.ttsModel}. Speech recognition
+                        and the LLM use Agora-managed services; Hindi speech uses your Murf
+                        integration.
+                      </p>
+                    </>
+                  )}
+                </fieldset>
+              )}
+              {embedded && (
+                <section className="voice-workspace-controls" aria-label="Voice controls">
+                  <div className="voice-primary-controls">
+                    <button
+                      type="button"
+                      className={`voice-microphone ${session ? 'is-active' : ''}`}
+                      disabled={busy || (!session && issues.length > 0)}
+                      onClick={session ? () => void toggleMute() : () => void start()}
+                      aria-label={
+                        session
+                          ? muted
+                            ? 'Resume microphone'
+                            : 'Mute microphone'
+                          : 'Start voice assistant'
+                      }
+                    >
+                      <Icon name="mic" size={25} />
+                    </button>
+                    <span>
+                      {busy
+                        ? 'Connecting…'
+                        : session
+                          ? muted
+                            ? 'Microphone paused'
+                            : 'Tap to mute'
+                          : 'Tap to speak'}
+                    </span>
+                    {session && (
+                      <button
+                        type="button"
+                        className="voice-end-button"
+                        onClick={() =>
+                          void (draft?.resource === 'bills' ? cancelBillingTask() : end())
+                        }
+                        disabled={busy}
+                      >
+                        {draft?.resource === 'bills' ? 'Cancel bill' : 'End'}
+                      </button>
+                    )}
+                  </div>
+                  <LiveTranscript
+                    items={transcripts}
+                    localUid={session?.uid || lastLocalUid.current}
+                    listening={Boolean(session && !muted)}
+                  />
+                  <div className="voice-language-row">
+                    <label htmlFor="shop-voice-language">Language</label>
+                    <select
+                      id="shop-voice-language"
+                      value={language}
+                      disabled={Boolean(session) || busy}
+                      onChange={(event) =>
+                        setLanguage(event.target.value as 'hi' | 'hinglish' | 'en')
+                      }
+                    >
+                      <option value="hi">Hindi</option>
+                      <option value="hinglish">Hinglish</option>
+                      <option value="en">English</option>
+                    </select>
+                  </div>
+                  <p
+                    className={`voice-session-status ${avatarState === 'error' ? 'has-error' : ''}`}
+                    role="status"
+                  >
+                    {error || status}
+                  </p>
+                </section>
+              )}
+              {!embedded && (
+                <section className="space-y-4 rounded-2xl border bg-white p-5">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       className={button}
-                      disabled={busy || Boolean(session) || engines.sarvam.ttsIssues.length > 0}
-                      onClick={() => void sampleSarvam()}
+                      disabled={busy || Boolean(session) || issues.length > 0}
+                      onClick={() => void start()}
                     >
-                      Generate Sarvam audio
+                      <Icon name="mic" size={18} />
+                      {busy
+                        ? 'Please wait…'
+                        : embedded
+                          ? 'Start Hindi voice assistant'
+                          : 'Start conversation'}
                     </button>
-                    {samples.map((sample) => (
-                      <div key={sample.url} className="mt-3">
-                        <p className="text-[10px]">
-                          {sample.voice} · {Math.round(sample.latency)} ms download · {sample.text}
-                        </p>
-                        <audio className="mt-2 w-full" controls src={sample.url} />
+                    <button
+                      className={secondaryButton}
+                      disabled={!session}
+                      onClick={() => void end()}
+                    >
+                      End session
+                    </button>
+                    <button
+                      className={secondaryButton}
+                      disabled={!session || busy}
+                      onClick={() => void toggleMute()}
+                    >
+                      {muted ? 'Unmute' : 'Mute'}
+                    </button>
+                    <button className={secondaryButton} disabled={!session} onClick={interrupt}>
+                      Stop local audio
+                    </button>
+                    {engine === 'agora' && (
+                      <button
+                        className={secondaryButton}
+                        disabled={!session}
+                        onClick={() => rtc.current?.resumePlayback()}
+                      >
+                        Resume speaker
+                      </button>
+                    )}
+                    {engine === 'sarvam' && (
+                      <button
+                        className={secondaryButton}
+                        disabled={!session || muted}
+                        onClick={() => (recording ? recorder.current?.stop() : void listen())}
+                      >
+                        {recording ? 'Finish speaking' : 'Listen again'}
+                      </button>
+                    )}
+                  </div>
+                  <p role="status" className="text-sm font-bold">
+                    {status}
+                  </p>
+                  <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+                    {[
+                      ['Engine', session?.engine || engine],
+                      ['Microphone', recording ? 'Recording' : microphone],
+                      ['Agent joined', agent ? 'Observed' : 'Not observed'],
+                      ['Audio received', audioReceived ? 'Observed' : 'Not observed'],
+                      ['Startup', ms(startup)],
+                      ['First transcript', ms(firstTranscript)],
+                      ['First audio', ms(firstAudio)],
+                      ['Last response', ms(responseTime)],
+                      ['Duration', `${seconds}s`],
+                      ['Interruptions', String(interrupts)],
+                      ['Reconnects', String(reconnects)],
+                    ].map(([label, value]) => (
+                      <div className="rounded-xl bg-zinc-50 p-3" key={label}>
+                        <small className="text-zinc-500">{label}</small>
+                        <b className="mt-1 block">{value}</b>
                       </div>
                     ))}
                   </div>
-                  <div className="rounded-2xl border border-zinc-200 p-4">
-                    <h3 className="font-bold">Agora sample</h3>
-                    <p className="my-2 text-xs">
-                      {agora.ttsModel} · {agora.voice}. The agent speaks this exact greeting in its
-                      own RTC channel.
-                    </p>
-                    <button
-                      className={secondaryButton}
-                      disabled={busy || Boolean(session) || engines.agora.issues.length > 0}
-                      onClick={() => {
-                        setEngine('agora')
-                        void start('agora', sentence)
+                  <p className="text-[10px] leading-5 text-zinc-500">
+                    Timings are observed in this browser. Account access and agent status alone do
+                    not prove audible playback. Stop local audio does not cancel the remote Agora
+                    turn.
+                  </p>
+                </section>
+              )}
+              {!embedded && (
+                <section className="rounded-2xl border bg-white p-5">
+                  <h2 className="font-extrabold">Conversation</h2>
+                  <div aria-live="polite" className="mt-3 max-h-80 space-y-3 overflow-y-auto">
+                    {messages.length === 0 && transcripts.length === 0 && (
+                      <p className="text-xs text-zinc-500">
+                        Your real transcripts and replies appear here.
+                      </p>
+                    )}
+                    {messages.map((message, i) => (
+                      <p
+                        key={i}
+                        className={`rounded-xl p-3 text-sm ${message.role === 'user' ? 'bg-zinc-50' : 'bg-green-50'}`}
+                      >
+                        <b className="mb-1 block text-[10px]">
+                          {message.role === 'user'
+                            ? 'You'
+                            : engine === 'sarvam'
+                              ? 'Sarvam AI'
+                              : 'Agora'}
+                        </b>
+                        {message.text}
+                      </p>
+                    ))}
+                    {transcripts.map((item) => (
+                      <p
+                        key={`${item.uid}:${item.turn_id}`}
+                        className="rounded-xl bg-zinc-50 p-3 text-sm"
+                      >
+                        <b className="block text-[10px]">
+                          {item.uid === session?.uid ? 'You' : 'Agora'} ·{' '}
+                          {item.status === 1 ? 'final' : 'interim'}
+                        </b>
+                        {item.text}
+                      </p>
+                    ))}
+                  </div>
+                  {engine === 'sarvam' ? (
+                    <form
+                      className="mt-4 flex gap-2"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        const command = text
+                        setText('')
+                        void send(command)
                       }}
                     >
-                      Join Agora and hear sample
-                    </button>
-                    <p className="mt-3 text-xs">
-                      {session?.engine === 'agora'
-                        ? audioReceived
-                          ? 'Actual remote audio received. Use End session when finished.'
-                          : 'Waiting for actual agent audio…'
-                        : 'No Agora audio generated yet.'}
+                      <input
+                        className={input}
+                        aria-label="Type a Sarvam command"
+                        placeholder="आज की बिक्री बताइए"
+                        disabled={!session}
+                        value={text}
+                        onChange={(e) => setText(e.target.value)}
+                        maxLength={2000}
+                      />
+                      <button className={button} disabled={!session || !text.trim()}>
+                        Send
+                      </button>
+                    </form>
+                  ) : (
+                    <p className="mt-3 text-xs text-zinc-500">
+                      Speak through Agora RTC. Typed Sarvam interpretation is never used for this
+                      engine.
                     </p>
+                  )}
+                  {draft && (
+                    <div className="mt-4 rounded-xl border border-green-200 p-4">
+                      <b>Draft ready for review</b>
+                      <p className="mt-1 text-xs">
+                        {session?.mode === 'test'
+                          ? 'Test only · saving is disabled.'
+                          : 'Review the actual items and amounts before confirming.'}
+                      </p>
+                      <button className={`${secondaryButton} mt-3`} onClick={() => setReview(true)}>
+                        Review draft
+                      </button>
+                    </div>
+                  )}
+                </section>
+              )}
+              {!embedded && (
+                <section className="rounded-2xl border bg-white p-5">
+                  <h2 className="font-extrabold">Hindi engine comparison</h2>
+                  <p className="mt-1 text-xs leading-6 text-zinc-500">
+                    Use the same sentence to compare accent, rupees, clarity and response speed.
+                    Only real provider audio is played.
+                  </p>
+                  <select
+                    className={`${input} mt-3`}
+                    aria-label="Comparison sentence"
+                    disabled={Boolean(session)}
+                    value={sentence}
+                    onChange={(e) => setSentence(e.target.value)}
+                  >
+                    {comparisonSentences.map((value) => (
+                      <option key={value}>{value}</option>
+                    ))}
+                  </select>
+                  <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                    <div className="rounded-2xl border border-green-100 bg-green-50/50 p-4">
+                      <h3 className="font-bold">Sarvam AI sample</h3>
+                      <p className="my-2 text-xs">
+                        {sarvam.ttsModel} · {sarvam.voice}
+                      </p>
+                      <button
+                        className={button}
+                        disabled={busy || Boolean(session) || engines.sarvam.ttsIssues.length > 0}
+                        onClick={() => void sampleSarvam()}
+                      >
+                        Generate Sarvam audio
+                      </button>
+                      {samples.map((sample) => (
+                        <div key={sample.url} className="mt-3">
+                          <p className="text-[10px]">
+                            {sample.voice} · {Math.round(sample.latency)} ms download ·{' '}
+                            {sample.text}
+                          </p>
+                          <audio className="mt-2 w-full" controls src={sample.url} />
+                        </div>
+                      ))}
+                    </div>
+                    <div className="rounded-2xl border border-zinc-200 p-4">
+                      <h3 className="font-bold">Agora sample</h3>
+                      <p className="my-2 text-xs">
+                        Agora ARES + Murf {agora.ttsModel}. The agent speaks this greeting in its
+                        own RTC channel.
+                      </p>
+                      <button
+                        className={secondaryButton}
+                        disabled={busy || Boolean(session) || engines.agora.issues.length > 0}
+                        onClick={() => {
+                          setEngine('agora')
+                          void start('agora', sentence)
+                        }}
+                      >
+                        Join Agora and hear sample
+                      </button>
+                      <p className="mt-3 text-xs">
+                        {session?.engine === 'agora'
+                          ? audioReceived
+                            ? 'Actual remote audio received. Use End session when finished.'
+                            : 'Waiting for actual agent audio…'
+                          : 'No Agora audio generated yet.'}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <p className="mt-3 text-[10px] text-zinc-500">
-                  Provider testing can use account credits. Pause sample players before starting a
-                  live microphone conversation.
-                </p>
-              </section>
+                  <p className="mt-3 text-[10px] text-zinc-500">
+                    Provider testing can use account credits. Pause sample players before starting a
+                    live microphone conversation.
+                  </p>
+                </section>
+              )}
             </>
           )}
           {review && draft && (
-            <Modal title="Review voice draft" close={() => setReview(false)}>
-              <DraftReview
-                draft={draft}
-                test={session?.mode === 'test'}
-                onConfirm={(edits) => confirm('हाँ', edits)}
-              />
+            <Modal
+              title={embedded && draft.resource === 'bills' ? 'Create bill' : 'Review voice draft'}
+              close={() => {
+                dismissedRevision.current = draft.revision
+                setReview(false)
+              }}
+            >
+              {embedded && draft.resource === 'bills' ? (
+                <div className="space-y-4">
+                  <p className="rounded-xl bg-emerald-50 p-3 text-xs leading-5" role="status">
+                    {draft.summary}
+                  </p>
+                  <BillEditor
+                    key={`${session?.sessionId || 'voice'}:${draft.revision}`}
+                    initialItems={
+                      draft.data.items as Parameters<typeof BillEditor>[0]['initialItems']
+                    }
+                    initialCustomer={String(draft.data.customerName || '')}
+                    initialCustomerId={
+                      draft.data.customer
+                        ? String(
+                            typeof draft.data.customer === 'object'
+                              ? (draft.data.customer as { id?: string }).id || ''
+                              : draft.data.customer,
+                          )
+                        : ''
+                    }
+                    initialDiscount={Number(draft.data.discount || 0)}
+                    initialPaymentMethod={String(draft.data.paymentMethod || 'cash')}
+                    initialPaymentStatus={String(draft.data.paymentStatus || 'due')}
+                    onVoiceSubmit={async (values: BillEditorValues) => {
+                      if (active.current) await confirm('हाँ', values, draft)
+                      else {
+                        const result = await shopAPI('/app-api/data/bills', values)
+                        if (lastSessionId.current)
+                          await shopAPI('/app-api/voice/session/stop', {
+                            sessionId: lastSessionId.current,
+                            preserveDraft: false,
+                          }).catch(() => {})
+                        onBill?.(result.doc.id)
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="w-full rounded-xl border border-red-200 px-4 py-3 text-sm font-bold text-red-700"
+                    disabled={busy}
+                    onClick={() => void cancelBillingTask()}
+                  >
+                    Cancel billing task
+                  </button>
+                </div>
+              ) : (
+                <DraftReview
+                  draft={draft}
+                  test={session?.mode === 'test'}
+                  onConfirm={(edits) => confirm('हाँ', edits)}
+                />
+              )}
             </Modal>
           )}
         </main>
