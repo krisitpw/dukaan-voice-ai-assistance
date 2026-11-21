@@ -36,6 +36,7 @@ export const recordChangesSchema = z
     method: z.enum(['cash', 'upi', 'card', 'bank']).optional(),
     expenseDate: z.iso.datetime({ offset: true }).optional(),
     paymentMethod: z.enum(['cash', 'upi', 'card', 'bank', 'credit']).optional(),
+    paymentStatus: z.enum(['paid', 'due']).optional(),
     customerName: z.string().trim().max(140).optional(),
     discount: z.number().finite().nonnegative().optional(),
   })
@@ -51,14 +52,25 @@ export const draftSchemas = {
 }
 
 export function fieldsForDraft(draft: Pick<Draft, 'resource' | 'operation'>) {
+  if (draft.resource === 'bills' && draft.operation === 'cancel_bill')
+    return schemas.bills.pick({ notes: true }).partial()
   if (draft.resource === 'bills' && draft.operation === 'update')
     return schemas.bills.pick({ customerName: true, notes: true }).partial()
   if (draft.resource === 'products' && draft.operation === 'update')
     return schemas.products.omit({ stock: true }).partial()
   return draftSchemas[draft.resource].partial()
 }
+/** Zod defaults on partial schemas must not overwrite fields the user did not submit. */
+export function parseDraftFields(draft: Pick<Draft, 'resource' | 'operation'>, input: unknown) {
+  const parsed = fieldsForDraft(draft).strict().parse(input) as Record<string, unknown>
+  return Object.fromEntries(
+    Object.keys(input as Record<string, unknown>).map((key) => [key, parsed[key]]),
+  )
+}
 export function draftMissing(draft: Pick<Draft, 'resource' | 'operation' | 'data'>) {
-  const schema = draft.operation === 'update' ? fieldsForDraft(draft) : draftSchemas[draft.resource]
+  const schema = ['update', 'cancel_bill'].includes(draft.operation || '')
+    ? fieldsForDraft(draft)
+    : draftSchemas[draft.resource]
   const result = schema.safeParse(draft.data)
   return result.success
     ? []

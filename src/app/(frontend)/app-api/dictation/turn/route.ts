@@ -1,9 +1,10 @@
+import { instrumentRoute } from '@/lib/performance'
 import { errorResponse, readJson, requireAppUser } from '@/lib/app-auth'
 import { enforceRateLimit } from '@/lib/rate-limit'
 import { assertSameOrigin, privateJSON } from '@/lib/voice/http'
 import { dictationTurn } from '@/lib/voice/dictation'
 
-export async function POST(request: Request) {
+export const POST = instrumentRoute('dictation.turn', async (request: Request) => {
   try {
     assertSameOrigin(request)
     const user = await requireAppUser()
@@ -12,4 +13,4 @@ export async function POST(request: Request) {
   } catch (error) {
     return errorResponse(error)
   }
-}
+})

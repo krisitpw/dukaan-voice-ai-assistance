@@ -54,6 +54,12 @@ export async function connectRTC(
     audioSeen = false,
     isMuted = false,
     renewing: Promise<void> | null = null
+  const autoplayFailed = () => {
+    if (!closed)
+      events.error(
+        'Audio playback was blocked by the browser. Mute and unmute the conversation to resume sound.',
+      )
+  }
   const toolkit = await kit.AgoraVoiceAI.init({
     rtcEngine: client,
     rtmEngine: rtm,
@@ -89,6 +95,7 @@ export async function connectRTC(
     remote = undefined
     if (!destroyed) {
       destroyed = true
+      AgoraRTC.off('autoplay-failed', autoplayFailed)
       try {
         await toolkit.unsubscribe()
       } catch {}
@@ -131,10 +138,10 @@ export async function connectRTC(
     () => void renew().catch(() => events.error('RTC token expired. End and reconnect.')),
   )
   client.on('user-joined', (user) => {
-    if (String(user.uid) === session.agentUid) events.agent(true)
+    if (!closed && String(user.uid) === session.agentUid) events.agent(true)
   })
   client.on('user-left', (user) => {
-    if (String(user.uid) === session.agentUid) events.agent(false)
+    if (!closed && String(user.uid) === session.agentUid) events.agent(false)
   })
   client.on('user-published', async (user, type) => {
     if (closed || String(user.uid) !== session.agentUid || type !== 'audio') return
@@ -149,8 +156,10 @@ export async function connectRTC(
       events.error('Agent audio subscription failed. Check speaker permission and reconnect.')
     }
   })
-  toolkit.on(kit.AgoraVoiceAIEvents.TRANSCRIPT_UPDATED, (items) =>
-    events.transcripts(normalizeTranscripts(items, session.uid, session.agentUid)),
+  toolkit.on(
+    kit.AgoraVoiceAIEvents.TRANSCRIPT_UPDATED,
+    (items) =>
+      !closed && events.transcripts(normalizeTranscripts(items, session.uid, session.agentUid)),
   )
   toolkit.on(kit.AgoraVoiceAIEvents.AGENT_INTERRUPTED, () => {
     events.speaking(false)
@@ -169,6 +178,7 @@ export async function connectRTC(
   toolkit.on(kit.AgoraVoiceAIEvents.AGENT_METRICS, (_uid, metrics) => events.metrics(metrics))
   try {
     assertOpen()
+    AgoraRTC.on('autoplay-failed', autoplayFailed)
     await rtm.login({ token: session.token })
     assertOpen()
     await toolkit.subscribeMessage(session.channel)

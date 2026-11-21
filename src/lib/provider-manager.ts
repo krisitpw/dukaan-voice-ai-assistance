@@ -1,3 +1,4 @@
+import { timed } from './performance'
 import { ApiError } from './app-auth'
 import { sarvamASR, sarvamTTS } from './voice/sarvam'
 import { parseVoiceIntentResponse } from './voice-contract'
@@ -68,12 +69,14 @@ async function secret(provider: Provider, index = 0) {
 }
 
 async function providerFetch(url: string, init: RequestInit, provider: Provider) {
-  const response = await fetch(url, {
-    ...init,
-    signal: init.signal
-      ? AbortSignal.any([init.signal, AbortSignal.timeout(30_000)])
-      : AbortSignal.timeout(30_000),
-  })
+  const response = await timed('provider', () =>
+    fetch(url, {
+      ...init,
+      signal: init.signal
+        ? AbortSignal.any([init.signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000),
+    }),
+  )
   if (!response.ok) {
     throw new ApiError(
       response.status >= 500 ? 502 : 422,

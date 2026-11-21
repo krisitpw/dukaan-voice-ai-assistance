@@ -4,7 +4,7 @@ import { ApiError } from '../api-error'
 import type { MySQLStore } from '../mysql/store'
 import { money, periodRange } from '../shop-utils'
 import { productKey } from '../voice-products'
-import { draftMissing, fieldsForDraft } from './action-fields'
+import { draftMissing, fieldsForDraft, parseDraftFields } from './action-fields'
 import type { ShopCommand, CommandResult } from './commands'
 import type { Conversation, Draft, VoiceUser } from './repository'
 import type { VoiceNavigation } from './navigation'
@@ -37,6 +37,12 @@ export async function extendedCommand(
     }
   }
   if (input.action === 'cancel_draft') {
+    if (context.suspendedBill) {
+      context.draft = context.suspendedBill
+      context.suspendedBill = undefined
+      context.draft.revision = ++context.revision
+      return { response: 'ग्राहक का ड्राफ्ट रद्द किया। बिल सुरक्षित है।', draft: context.draft }
+    }
     context.pendingEdit = undefined
     context.draft = undefined
     context.revision++
@@ -72,84 +78,19 @@ export async function extendedCommand(
       store,
     )
     const range = periodRange(input.period)
-    const [billResult, expenseResult, productResult, paymentResult] = await Promise.all([
-      all('bills', {
-        createdAt: { greater_than_equal: range.from, less_than_equal: range.to },
-        paymentStatus: { not_equals: 'cancelled' },
-      }),
-      all('expenses', {
-        expenseDate: { greater_than_equal: range.from, less_than_equal: range.to },
-      }),
-      all('products'),
-      all('payments'),
-    ])
-    const bills = billResult.docs.filter((bill) => bill.paymentStatus !== 'cancelled')
-    const sales = bills.reduce((sum, bill) => sum + Number(bill.total || 0), 0)
-    const expenses = expenseResult.docs.reduce((sum, expense) => sum + Number(expense.amount), 0)
-    const dues = bills.reduce((sum, bill) => sum + Number(bill.balanceDue || 0), 0)
-    const initialCollections = bills.reduce((sum, bill) => {
-      const allocated = paymentResult.docs
-        .filter((payment) => payment.bill === bill.id)
-        .reduce(
-          (total, payment) =>
-            total + (payment.direction === 'refunded' ? -1 : 1) * Number(payment.amount),
-          0,
-        )
-      return sum + Math.max(0, Number(bill.total || 0) - Number(bill.balanceDue || 0) - allocated)
-    }, 0)
-    const collections =
-      initialCollections +
-      paymentResult.docs
-        .filter(
-          (payment) =>
-            Date.parse(payment.paidAt) >= Date.parse(range.from) &&
-            Date.parse(payment.paidAt) <= Date.parse(range.to),
-        )
-        .reduce(
-          (sum, payment) =>
-            sum + (payment.direction === 'refunded' ? -1 : 1) * Number(payment.amount),
-          0,
-        )
-    const lowStock = productResult.docs.filter(
-      (product) => product.active && product.stock <= Number(product.lowStockAt ?? 5),
-    )
-    const sold = new Map<string, { name: string; unit: string; quantity: number; sales: number }>()
-    for (const bill of bills)
-      for (const item of bill.items || []) {
-        const key = `${item.name}:${item.unit}`
-        const row = sold.get(key) || { name: item.name, unit: item.unit, quantity: 0, sales: 0 }
-        row.quantity += Number(item.quantity)
-        row.sales += Math.max(
-          0,
-          Number(item.quantity) * Number(item.unitPrice) - Number(item.discount || 0),
-        )
-        sold.set(key, row)
-      }
-    const topProducts = [...sold.values()].sort((a, b) => b.sales - a.sales).slice(0, 5)
-    const data = {
-      period: input.period,
-      range,
-      sales,
-      expenses,
-      collections,
-      dues,
-      billCount: bills.length,
-      averageBill: bills.length ? sales / bills.length : 0,
-      salesLessExpenses: sales - expenses,
-      lowStock: lowStock.map(({ name, stock, unit }) => ({ name, stock, unit })),
-      topProducts,
-    }
+    const summary = await store.businessInsights(user, range.from, range.to)
+    const { sales, expenses, collections, dues, billCount, lowStock, lowStockCount, topProducts } =
+      summary
+    const data = { ...summary, period: input.period, range }
     return {
-      response: `बिक्री ${money(sales)}, ${bills.length} बिल, वसूली ${money(collections)}, खर्च ${money(expenses)}, बकाया ${money(dues)}। औसत बिल ${money(data.averageBill)}। बिक्री घटा खर्च ${money(data.salesLessExpenses)} है; यह वास्तविक मुनाफा नहीं है। कम स्टॉक ${lowStock.length} सामान में है।${topProducts.length ? ` सबसे अधिक बिक्री: ${topProducts.map((p) => `${p.name} ${money(p.sales)}`).join('। ')}।` : ''}`,
+      response: `बिक्री ${money(sales)}, ${billCount} बिल, वसूली ${money(collections)}, खर्च ${money(expenses)}, बकाया ${money(dues)}। औसत बिल ${money(data.averageBill)}। बिक्री घटा खर्च ${money(data.salesLessExpenses)} है; यह वास्तविक मुनाफा नहीं है। कम स्टॉक ${lowStockCount} सामान में है।${topProducts.length ? ` सबसे अधिक बिक्री: ${topProducts.map((p) => `${p.name} ${money(p.sales)}`).join('। ')}।` : ''}`,
       data,
       draft: context.draft,
     }
   }
   if (input.action === 'update_draft') {
     if (!context.draft) return { response: 'पहले बताइए कौन सा रिकॉर्ड बनाना या बदलना है।' }
-    const changes = fieldsForDraft(context.draft)
-      .strict()
-      .parse(input.fields || {})
+    const changes = parseDraftFields(context.draft, input.fields || {})
     const draft = {
       ...context.draft,
       data: { ...context.draft.data, ...changes },
@@ -160,11 +101,18 @@ export async function extendedCommand(
   }
   if (input.action === 'draft_customer' || input.action === 'draft_product') {
     const resource = input.action === 'draft_customer' ? 'customers' : 'products'
+    if (
+      resource === 'customers' &&
+      context.draft?.resource === 'bills' &&
+      !context.draft.data.customer &&
+      !context.suspendedBill
+    ) {
+      context.suspendedBill = structuredClone(context.draft)
+      context.draft = undefined
+    }
     if (context.draft && context.draft.resource !== resource)
       return { response: 'पहले मौजूदा ड्राफ्ट सेव या रद्द करें।', draft: context.draft }
-    const fields = fieldsForDraft({ resource })
-      .strict()
-      .parse(input.fields || {})
+    const fields = parseDraftFields({ resource }, input.fields || {})
     return finish({
       ...(context.draft || {}),
       resource,
@@ -172,6 +120,35 @@ export async function extendedCommand(
       missing: [],
       revision: ++context.revision,
       summary: resource === 'customers' ? 'ग्राहक की जानकारी तैयार है' : 'सामान की जानकारी तैयार है',
+    })
+  }
+  if (input.action === 'send_bill_whatsapp') {
+    const bills = await all('bills', { invoiceNumber: { equals: input.query || '' } })
+    if (bills.docs.length !== 1)
+      return { response: 'सेव किए हुए बिल का पूरा नंबर बताइए।', draft: context.draft }
+    return {
+      response: 'WhatsApp भेजने से पहले बिल, ग्राहक और सहमति की समीक्षा करें।',
+      navigation: navigate('bill-detail', bills.docs[0].id),
+      deliveryBillId: bills.docs[0].id,
+    }
+  }
+  if (input.action === 'cancel_bill') {
+    if (context.draft) return { response: 'पहले मौजूदा ड्राफ्ट सेव या रद्द करें।', draft: context.draft }
+    const bills = await all('bills', { invoiceNumber: { equals: input.query || '' } })
+    if (bills.docs.length !== 1) return { response: 'रद्द करने के लिए बिल का पूरा नंबर बताइए।' }
+    const bill = bills.docs[0],
+      payments = await all('payments', { bill: { equals: bill.id } })
+    if (bill.paymentStatus !== 'due' || payments.totalDocs)
+      return { response: 'केवल बिना भुगतान वाला बिल रद्द कर सकते हैं। पहले भुगतान का निपटारा करें।' }
+    return finish({
+      resource: 'bills',
+      operation: 'cancel_bill',
+      recordId: bill.id,
+      sourceUpdatedAt: bill.updatedAt,
+      data: { notes: bill.notes || '' },
+      revision: ++context.revision,
+      missing: [],
+      summary: `${bill.invoiceNumber} रद्द होगा और स्टॉक लौटेगा। पुष्टि करें`,
     })
   }
   if (input.action !== 'edit_record') return undefined
@@ -184,7 +161,17 @@ export async function extendedCommand(
       draft: context.draft,
     }
   if (context.draft) return { response: 'पहले मौजूदा ड्राफ्ट सेव या रद्द करें।', draft: context.draft }
-  const records = await all(resource)
+  const fields =
+    resource === 'bills'
+      ? ['id', 'invoiceNumber']
+      : resource === 'products'
+        ? ['id', 'name', 'sku', 'barcode']
+        : resource === 'customers'
+          ? ['id', 'name', 'phone']
+          : ['id', 'description']
+  const records = input.query
+    ? await all(resource, { or: fields.map((field) => ({ [field]: { equals: input.query } })) })
+    : { docs: [] as any[] }
   const query = productKey(input.query || '')
   const matches = query
     ? records.docs.filter((record) => {
@@ -231,7 +218,7 @@ export async function extendedCommand(
       ),
     )
   }
-  Object.assign(data, schema.strict().parse(input.fields || {}))
+  Object.assign(data, parseDraftFields({ resource, operation }, input.fields || {}))
   if (!record.updatedAt)
     throw new ApiError(
       409,

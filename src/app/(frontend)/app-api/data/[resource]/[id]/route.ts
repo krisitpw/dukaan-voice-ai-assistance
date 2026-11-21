@@ -1,5 +1,6 @@
 import { getStore } from '@/lib/mysql/store'
 import { ApiError, errorResponse, readJson, requireAppUser } from '@/lib/app-auth'
+import { shopOf } from '@/lib/voice/repository'
 import { writeAudit } from '@/lib/audit'
 import { enforceRateLimit } from '@/lib/rate-limit'
 
@@ -65,20 +66,18 @@ export async function PATCH(
       resources[resource].filter((key) => body[key] !== undefined).map((key) => [key, body[key]]),
     )
     const payload = await getStore()
-    const doc = await payload.update({
-      collection: resource,
-      id,
-      data,
-      user,
-      overrideAccess: false,
-    })
-    await writeAudit({
-      user,
-      action: 'update',
-      resource,
-      resourceId: id,
-      request,
-      metadata: { fields: Object.keys(data) },
+    const doc = await payload.withShopLock(shopOf(user), async (tx) => {
+      const saved = await tx.update({ collection: resource, id, data, user, overrideAccess: false })
+      await writeAudit({
+        store: tx,
+        user,
+        action: 'update',
+        resource,
+        resourceId: id,
+        request,
+        metadata: { fields: Object.keys(data) },
+      })
+      return saved
     })
     return Response.json({ ok: true, doc })
   } catch (error) {

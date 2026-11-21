@@ -1,5 +1,5 @@
 import { createHash } from 'crypto'
-import { getStore } from '@/lib/mysql/store'
+import { getStore, type MySQLStore } from '@/lib/mysql/store'
 import { getUserShopId } from '@/collections/access'
 
 export async function writeAudit({
@@ -9,6 +9,7 @@ export async function writeAudit({
   resourceId,
   request,
   metadata,
+  store,
 }: {
   user: {
     id: string | number
@@ -19,6 +20,7 @@ export async function writeAudit({
   resource: string
   resourceId?: string | number
   request?: Request
+  store?: MySQLStore
   metadata?: Record<string, unknown>
 }) {
   const shop = getUserShopId(user)
@@ -27,7 +29,7 @@ export async function writeAudit({
   const ipHash = createHash('sha256')
     .update(`${forwarded}:${process.env.AUDIT_HASH_SALT || 'dukaan-runtime'}`)
     .digest('hex')
-  const payload = await getStore()
+  const payload = store || (await getStore())
   await payload.create({
     collection: 'audit-logs',
     data: {

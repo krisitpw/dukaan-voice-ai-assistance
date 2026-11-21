@@ -12,6 +12,22 @@ export function voiceTrigger(raw: string): ShopCommand | null {
     .replace(/[.!?।]+$/g, '')
   if (/(?:\bdon'?t\b|\bdo not\b|\bmat\b|मत|नहीं)/i.test(text)) return null
   const make = (value: Record<string, unknown>) => commandSchema.parse(value)
+  const custom = text.match(
+    /^(?:yes )?add custom item (\d+(?:\.\d+)?) (kg|g|l|ml|piece|pack|box) (.+?) at (\d+(?:\.\d+)?)$/i,
+  )
+  if (custom)
+    return make({
+      action: 'add_custom_item',
+      customApproved: true,
+      items: [
+        {
+          name: custom[3],
+          quantity: Number(custom[1]),
+          unit: custom[2].toLowerCase(),
+          unitPrice: Number(custom[4]),
+        },
+      ],
+    })
   if (isExplicitConfirmation(text)) return make({ action: 'request_save' })
   if (
     /^(?:cancel (?:the )?(?:draft|bill)|draft cancel karo|bill cancel karo|ड्राफ्ट रद्द करो|बिल रद्द करो)$/i.test(
@@ -46,6 +62,12 @@ export function voiceTrigger(raw: string): ShopCommand | null {
       return make({ action: 'navigate', screen })
   const invoice = text.match(/^(?:open|show|खोलो)\s+(?:bill|invoice|बिल)\s+([\w-]+)$/i)
   if (invoice) return make({ action: 'navigate', screen: 'bill-detail', query: invoice[1] })
+  const delivery = text.match(
+    /^(?:send|भेजो)\s+(?:bill|invoice|बिल)\s+([\w-]+)\s+(?:on whatsapp|via whatsapp|whatsapp par|व्हाट्सऐप पर)$/i,
+  )
+  if (delivery) return make({ action: 'send_bill_whatsapp', query: delivery[1] })
+  const cancelBill = text.match(/^(?:cancel invoice|cancel saved bill|बिल रद्द करो)\s+([\w-]+)$/i)
+  if (cancelBill) return make({ action: 'cancel_bill', query: cancelBill[1] })
   const editTarget = text.match(
     /^(?:edit\s+)(bill|product|customer|expense)$|^(bill|product|customer|expense|बिल|सामान|ग्राहक|खर्च)\s+(?:edit karo|edit kar do|एडिट करो|बदलो)$/i,
   )
@@ -105,6 +127,18 @@ export function voiceTrigger(raw: string): ShopCommand | null {
       : make({ action: 'apply_bill_discount', amount: Number(discount[1]) })
   if (/^(?:remove discount|discount hatao|छूट हटाओ)$/i.test(text))
     return make({ action: 'remove_bill_discount' })
+  const paymentStatus = text.match(/^(?:set )?payment status (paid|due)$/i)
+  if (paymentStatus)
+    return make({
+      action: 'update_draft',
+      fields: { paymentStatus: paymentStatus[1].toLowerCase() },
+    })
+  const paymentMethod = text.match(/^(?:set )?payment method (cash|upi|card|credit)$/i)
+  if (paymentMethod)
+    return make({
+      action: 'update_draft',
+      fields: { paymentMethod: paymentMethod[1].toLowerCase() },
+    })
   const quantityChange =
     text.match(
       /^(.+?)\s+(\d+(?:\.\d+)?|paav|aadha|sawa|dedh|paune do|dhai|sadhe teen|पाव|आधा|सवा|डेढ़|पौने दो|ढाई|साढ़े तीन)\s*(kg|kilo|किलो|g|ग्राम|l|लीटर|ml|piece|pack|box)\s+(?:kar do|karo|कर दो|करो)$/i,

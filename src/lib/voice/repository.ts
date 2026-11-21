@@ -13,7 +13,7 @@ export const shopOf = (user: VoiceUser) =>
   String(typeof user.shop === 'object' ? user.shop!.id : user.shop)
 export type Draft = {
   resource: 'bills' | 'expenses' | 'payments' | 'inventory-movements' | 'products' | 'customers'
-  operation?: 'create' | 'update' | 'replace_bill'
+  operation?: 'create' | 'update' | 'replace_bill' | 'cancel_bill'
   recordId?: string
   sourceUpdatedAt?: string
   data: Record<string, unknown>
@@ -23,6 +23,7 @@ export type Draft = {
 }
 export type Conversation = {
   history: Array<{ role: 'user' | 'assistant'; content: string }>
+  mode?: 'shop' | 'test'
   draft?: Draft
   revision: number
   lastSaved?: { resource: string; recordId: string; message: string }
@@ -30,8 +31,10 @@ export type Conversation = {
   llmUsageId?: string
   usageId?: string
   processed?: Record<string, unknown>
+  processedTurnIds?: string[]
   navigation?: VoiceNavigation | 'bills'
   pendingEdit?: { resource: 'bills' | 'products' | 'customers' | 'expenses' }
+  suspendedBill?: Draft
 }
 export type VoiceSession = {
   id: string
@@ -128,9 +131,10 @@ export async function loadConversationSession(
   return row
 }
 export function readConversation(row: ConversationSession): Conversation {
-  return row.context
+  const context = row.context
     ? JSON.parse(decryptCredential('agora', `voice-context:${row.id}`, unpack(row.context)))
     : { history: [], revision: 0 }
+  return { ...context, mode: row.mode }
 }
 export async function saveConversation(
   store: MySQLStore,
@@ -186,11 +190,6 @@ export async function confirmDraft(
       if (row.mode !== 'shop')
         throw new ApiError(403, 'TEST_MODE', 'Voice tests cannot modify shop records.')
       const cx = store.getTransactionConnection()
-      const [previous] = await cx.query<any[]>(
-        'SELECT resource,recordId FROM dukaan_voice_actions WHERE sessionId=? AND revision=?',
-        [row.id, revision],
-      )
-      if (previous[0]) return { ok: true, saved: true, replayed: true, ...previous[0] }
       const { isExplicitConfirmation } = await import('./catalog')
       if (!isExplicitConfirmation(confirmation))
         throw new ApiError(
@@ -198,6 +197,11 @@ export async function confirmDraft(
           'CONFIRMATION_REQUIRED',
           'Explicit confirmation is required. Nothing was saved.',
         )
+      const [previous] = await cx.query<any[]>(
+        'SELECT resource,recordId FROM dukaan_voice_actions WHERE sessionId=? AND revision=?',
+        [row.id, revision],
+      )
+      if (previous[0]) return { ok: true, saved: true, replayed: true, ...previous[0] }
       const draft = context.draft
       if (!draft || draft.revision !== revision)
         throw new ApiError(409, 'DRAFT_CHANGED', 'The draft changed. Review the latest details.')
@@ -225,7 +229,7 @@ export async function confirmDraft(
         if (result.docs.length === 1) draft.data.customer = result.docs[0].id
       }
       draft.data = applyDraftEdits(draft, {})
-      if (draft.operation === 'update' || draft.operation === 'replace_bill') {
+      if (['update', 'replace_bill', 'cancel_bill'].includes(draft.operation || '')) {
         if (!draft.recordId || !draft.sourceUpdatedAt)
           throw new ApiError(
             409,
@@ -271,11 +275,14 @@ export async function confirmDraft(
         }
       }
       const doc =
-        draft.operation === 'update'
+        draft.operation === 'update' || draft.operation === 'cancel_bill'
           ? await store.update({
               collection: draft.resource,
               id: draft.recordId!,
-              data: draft.data,
+              data:
+                draft.operation === 'cancel_bill'
+                  ? { ...draft.data, paymentStatus: 'cancelled' }
+                  : draft.data,
               user,
               overrideAccess: false,
             } as never)
@@ -318,14 +325,26 @@ export async function confirmDraft(
         resource: draft.resource,
         recordId: doc.id,
         message:
-          draft.operation === 'replace_bill'
-            ? 'पुराना बिल रद्द करके संशोधित बिल नए नंबर से सेव कर दिया है।'
-            : draft.operation === 'update'
-              ? 'आपके बदलाव सेव हो गए हैं।'
-              : messages[draft.resource],
+          draft.operation === 'cancel_bill'
+            ? 'बिल रद्द हो गया है। स्टॉक वापस कर दिया है।'
+            : draft.operation === 'replace_bill'
+              ? 'पुराना बिल रद्द करके संशोधित बिल नए नंबर से सेव कर दिया है।'
+              : draft.operation === 'update'
+                ? 'आपके बदलाव सेव हो गए हैं।'
+                : messages[draft.resource],
       }
       context.turnVersion = (context.turnVersion || 0) + 1
       context.draft = undefined
+      if (draft.resource === 'customers' && context.suspendedBill) {
+        context.draft = {
+          ...context.suspendedBill,
+          data: { ...context.suspendedBill.data, customer: doc.id, customerName: draft.data.name },
+          revision: ++context.revision,
+        }
+        const { draftMissing } = await import('./action-fields')
+        context.draft.missing = draftMissing(context.draft)
+        context.suspendedBill = undefined
+      }
       context.history.push({
         role: 'assistant',
         content: `Backend confirmed ${draft.resource} saved: ${doc.id}.`,
@@ -338,6 +357,7 @@ export async function confirmDraft(
         recordId: doc.id,
         replayed: false,
         message: context.lastSaved.message,
+        draft: context.draft || null,
         ...(draft.resource === 'bills'
           ? {
               total: Number((doc as unknown as Record<string, unknown>).total || 0),

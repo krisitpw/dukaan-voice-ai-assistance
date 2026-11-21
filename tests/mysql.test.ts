@@ -1,5 +1,7 @@
 import { config } from 'dotenv'
 config({ path: '.env.local', quiet: true })
+import { assertTestDatabase } from './assert-test-database'
+assertTestDatabase()
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -152,6 +154,36 @@ test('MySQL tenant, inventory, billing and payment invariants', async (t) => {
           3,
         )
       })
+      await t.test(
+        'a failure after the first stock movement rolls back every bill line and movement',
+        async () => {
+          const before = await tx.count({ collection: 'inventory-movements', user })
+          await assert.rejects(
+            tx.create({
+              collection: 'bills',
+              user,
+              data: {
+                invoiceNumber: 'ROLLBACK-MULTI',
+                paymentMethod: 'credit',
+                paymentStatus: 'due',
+                items: [
+                  { ...item, quantity: 1 },
+                  { ...item, quantity: 100000 },
+                ],
+              },
+            }),
+          )
+          assert.equal(
+            (await tx.findByID({ collection: 'products', id: product.id, user, depth: 0 })).stock,
+            3,
+          )
+          assert.equal((await tx.count({ collection: 'bills', user })).totalDocs, 1)
+          assert.equal(
+            (await tx.count({ collection: 'inventory-movements', user })).totalDocs,
+            before.totalDocs,
+          )
+        },
+      )
       await t.test('editing bill notes preserves payment status', async () => {
         const bill = await tx.update({
           collection: 'bills',
@@ -228,25 +260,45 @@ test('MySQL tenant, inventory, billing and payment invariants', async (t) => {
         await assert.rejects(tx.delete({ collection: 'bills', id: billId, user }))
       })
       await t.test('cancel and adjust stock with durable movement history', async () => {
+        await assert.rejects(
+          tx.update({
+            collection: 'bills',
+            id: billId,
+            user,
+            data: { paymentStatus: 'cancelled' },
+          }),
+          (e: unknown) => e instanceof ApiError && e.code === 'PAYMENT_WORKFLOW',
+        )
+        const eligible = await tx.create({
+          collection: 'bills',
+          user,
+          data: {
+            invoiceNumber: 'TEST-CANCEL',
+            paymentStatus: 'due',
+            paymentMethod: 'credit',
+            items: [item],
+          },
+        })
+        const cancelId = eligible.id
         await tx.update({
           collection: 'bills',
-          id: billId,
+          id: cancelId,
           user,
           data: { paymentStatus: 'cancelled' },
         })
         assert.equal(
           (await tx.findByID({ collection: 'products', id: product.id, user, depth: 0 })).stock,
-          5,
+          3,
         )
         await tx.update({
           collection: 'bills',
-          id: billId,
+          id: cancelId,
           user,
           data: { paymentStatus: 'cancelled' },
         })
         assert.equal(
           (await tx.findByID({ collection: 'products', id: product.id, user, depth: 0 })).stock,
-          5,
+          3,
         )
         await tx.create({
           collection: 'inventory-movements',
@@ -255,9 +307,9 @@ test('MySQL tenant, inventory, billing and payment invariants', async (t) => {
         })
         assert.equal(
           (await tx.findByID({ collection: 'products', id: product.id, user, depth: 0 })).stock,
-          7,
+          5,
         )
-        assert.equal((await tx.count({ collection: 'inventory-movements', user })).totalDocs, 3)
+        assert.equal((await tx.count({ collection: 'inventory-movements', user })).totalDocs, 5)
       })
       await t.test('server-generated invoice numbers use shop settings', async () => {
         await tx.update({
@@ -343,8 +395,11 @@ test('MySQL tenant, inventory, billing and payment invariants', async (t) => {
             user,
             depth: 0,
           })
-          assert.equal(productNow.stock, 6)
-          assert.equal((await tx.count({ collection: 'bills', user })).totalDocs, 2)
+          assert.equal(productNow.stock, backup.data.products[0].stock)
+          assert.equal(
+            (await tx.count({ collection: 'bills', user })).totalDocs,
+            backup.data.bills.length,
+          )
           await assert.rejects(tx.restoreSnapshot(user, { ...backup, shop: otherShop.id }, true))
         },
       )

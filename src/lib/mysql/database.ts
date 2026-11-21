@@ -1,4 +1,5 @@
 import 'server-only'
+import { timed } from '../performance'
 import { createPool, type PoolConnection } from 'mysql2/promise'
 
 const globalDB = globalThis as unknown as { dukaanDB?: ReturnType<typeof createPool> }
@@ -14,6 +15,9 @@ export function getPool() {
       ...(process.env.MYSQL_USE_SOCKET === 'true' ? { socketPath: process.env.MYSQL_SOCKET } : {}),
       timezone: 'Z',
       connectionLimit: 10,
+      waitForConnections: true,
+      queueLimit: 100,
+      connectTimeout: 10000,
       decimalNumbers: true,
       supportBigNumbers: true,
       bigNumberStrings: true,
@@ -23,7 +27,7 @@ export function getPool() {
   return globalDB.dukaanDB
 }
 export async function transaction<T>(run: (connection: PoolConnection) => Promise<T>): Promise<T> {
-  const connection = await getPool().getConnection()
+  const connection = await timed('pool', () => getPool().getConnection())
   try {
     await connection.beginTransaction()
     const result = await run(connection)

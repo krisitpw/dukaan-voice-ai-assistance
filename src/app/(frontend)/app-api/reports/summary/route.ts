@@ -18,6 +18,11 @@ export async function GET(request: Request) {
       Date.parse(to) - Date.parse(from) > 366 * 86400000
     )
       throw new ApiError(422, 'INVALID_RANGE', 'Choose a valid range of up to 366 days.')
+    if (url.searchParams.get('format') !== 'csv')
+      return Response.json(
+        { ok: true, ...(await (await getStore()).reportSummary(user, from, to)) },
+        { headers: { 'Cache-Control': 'private, no-store' } },
+      )
     const store = await getStore(),
       [billResult, expenseResult] = await Promise.all([
         store.find({

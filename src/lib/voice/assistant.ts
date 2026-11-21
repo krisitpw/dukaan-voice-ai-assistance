@@ -1,3 +1,4 @@
+import { ApiError } from '../api-error'
 import 'server-only'
 import { engineSchema, type VoiceEngine } from './engines'
 import { commandSchema, runCommand } from './commands'
@@ -13,6 +14,19 @@ export async function executeVoiceCommand(
   store: MySQLStore,
 ) {
   engineSchema.parse(engine)
-  return runCommand(user, commandSchema.parse(command), context, store)
+  return executeBusinessCommand(user, command, context, store)
 }
 export const confirmVoiceAction = confirmDraft
+
+/** Shared action boundary for voice, typed commands and external dictation. */
+export async function executeBusinessCommand(
+  user: VoiceUser,
+  command: unknown,
+  context: Conversation,
+  store: MySQLStore,
+) {
+  const parsed = commandSchema.parse(command)
+  if (context.mode === 'test' && parsed.action === 'send_bill_whatsapp')
+    throw new ApiError(403, 'TEST_MODE', 'Voice tests cannot start invoice delivery.')
+  return runCommand(user, parsed, context, store)
+}

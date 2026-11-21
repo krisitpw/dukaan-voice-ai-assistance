@@ -1,5 +1,6 @@
 import { config } from 'dotenv'
 config({ path: '.env.local', quiet: true })
+import { assertTestDatabase } from './assert-test-database'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, createHash } from 'node:crypto'
@@ -568,6 +569,7 @@ test('official Platform SDK lifecycle uses saved agents, sessions, idempotency a
   assert(!('agent_name' in requests.at(-1)!.body.agent))
 })
 test('voice drafts use existing scoped transactional business services', async (t) => {
+  assertTestDatabase()
   const rollback = new Error('ROLLBACK_VOICE_FIXTURES'),
     store = await getStore()
   try {
@@ -648,6 +650,12 @@ test('voice drafts use existing scoped transactional business services', async (
           user,
           data: { name: 'Sugar', sku: 'SUGAR-VOICE', unit: 'kg', salePrice: 45, stock: 10 },
         })
+      await tx.create({
+        collection: 'customers',
+        user,
+        overrideAccess: false,
+        data: { name: 'रमेश', phone: '+919000000003' },
+      })
       const cx = tx.getTransactionConnection(),
         sessionId = randomUUID()
       await cx.execute(

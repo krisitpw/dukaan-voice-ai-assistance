@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseVoicePrice, parseVoiceQuantity } from '../src/lib/voice/quantity'
 import { basicCommand } from '../src/lib/basic-commands'
-import { calculateBillAmounts } from '../src/lib/bill-calculations'
+import { calculateBillAmounts, sumDecimalAmounts } from '../src/lib/bill-calculations'
 
 test('Hindi and Hinglish grocery quantities are parsed deterministically', () => {
   assert.deepEqual(parseVoiceQuantity('पाव किलो', 'kg'), { quantity: 0.25, unit: 'kg' })
@@ -106,4 +106,9 @@ test('bill financial arithmetic uses exact decimal products and four-place half-
     () => calculateBillAmounts([{ quantity: Infinity, unitPrice: 2 }]),
     /Invalid decimal/,
   )
+})
+
+test('signed stored decimal aggregates retain exact balances and refunds', () => {
+  assert.equal(sumDecimalAmounts([0.1, 0.2, -0.1]), 0.2)
+  assert.equal(sumDecimalAmounts([0.1, -0.3]), -0.2)
 })

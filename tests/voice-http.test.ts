@@ -1,0 +1,610 @@
+import { config } from 'dotenv'
+config({ path: '.env.local', quiet: true })
+import { assertTestDatabase } from './assert-test-database'
+assertTestDatabase()
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID, createHmac } from 'node:crypto'
+import { writeFile } from 'node:fs/promises'
+import { getStore } from '../src/lib/mysql/store'
+import { getPool } from '../src/lib/mysql/database'
+import { saveProviderCredentials } from '../src/lib/provider-credentials'
+import { dictationTurn } from '../src/lib/voice/dictation'
+import { confirmDraft } from '../src/lib/voice/repository'
+import { calculateBillAmounts } from '../src/lib/bill-calculations'
+import { confirmInvoiceDelivery } from '../src/lib/invoice-delivery'
+import type { VoiceUser } from '../src/lib/voice/repository'
+const base = process.env.DUKAAN_TEST_BASE_URL!
+if (!base) throw new Error('The disposable runner must supply the isolated HTTP test server.')
+const webhookSecret = 'a'.repeat(32)
+const httpFetch = globalThis.fetch
+let checks = 0
+async function request(path: string, body?: unknown, cookie = '', method = body ? 'POST' : 'GET') {
+  const response = await httpFetch(base + path, {
+    method,
+    headers: {
+      Origin: base,
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const data = await response.json()
+  return { response, data }
+}
+test('authenticated HTTP command persistence, isolation, recovery and reviewed invoice delivery', async () => {
+  const store = await getStore()
+  try {
+    const plan = await store.create({
+      collection: 'plans',
+      overrideAccess: true,
+      data: {
+        name: 'Disposable trial',
+        code: 'free-trial',
+        price: 0,
+        currency: 'INR',
+        billingCycle: 'trial',
+        durationDays: 2,
+        voiceMinutes: 100,
+        aiRequests: 1000,
+        maxUsers: 10,
+        maxShops: 10,
+        maxProducts: 1000,
+        maxBills: 1000,
+        whatsappEnabled: true,
+        reportsEnabled: true,
+        active: true,
+      },
+    })
+    async function register(index: number) {
+      const result = await request('/app-api/auth/register', {
+        name: 'Disposable owner',
+        shopName: 'Disposable HTTP shop',
+        phone: `+91900000000${index}`,
+        email: `http-${randomUUID()}@example.invalid`,
+        password: randomUUID() + 'Aa1!',
+      })
+      assert.equal(result.response.status, 201, JSON.stringify(result.data))
+      const cookie = result.response.headers
+        .getSetCookie()
+        .map((v) => v.split(';')[0])
+        .join('; ')
+      assert(cookie)
+      return { cookie, user: result.data.user }
+    }
+    const first = await register(1),
+      second = await register(2)
+    const identity = (await request('/app-api/auth/me', undefined, first.cookie)).data
+    const owner = await store.findByID({
+      collection: 'users',
+      id: identity.user.id,
+      overrideAccess: true,
+      depth: 0,
+    })
+    const user = { ...owner, collection: 'users' } as VoiceUser
+    let sessionId: string | undefined
+    const requestId = randomUUID()
+    async function command(text: string) {
+      const value = await request(
+        '/app-api/dictation/turn',
+        { sessionId, requestId, turnId: randomUUID(), text },
+        first.cookie,
+      )
+      assert.equal(value.response.status, 200, JSON.stringify(value.data))
+      sessionId = value.data.sessionId
+      checks++
+      return value.data
+    }
+    async function confirm(draft: any) {
+      const value = await request(
+        '/app-api/voice/conversation/confirm',
+        { sessionId, revision: draft.revision, confirmation: 'हाँ' },
+        first.cookie,
+      )
+      assert.equal(value.response.status, 200, JSON.stringify(value.data))
+      checks++
+      return value.data
+    }
+    let draft = (await command('add product Sugar sku HTTP-SUG unit kg price 50 stock 20')).draft
+    assert.equal(draft.resource, 'products')
+    const productId = (await confirm(draft)).recordId
+    draft = (await command('add customer Ramesh phone +919000000003')).draft
+    assert.equal(draft.resource, 'customers')
+    const customerId = (await confirm(draft)).recordId
+    const added = await command('Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo')
+    assert.equal(
+      added.draft?.resource,
+      'bills',
+      JSON.stringify({ response: added.response, resource: added.draft?.resource }),
+    )
+    assert.equal(added.totals.total, 100)
+    const saved = await confirm(added.draft)
+    const replay = await request(
+      '/app-api/voice/conversation/confirm',
+      { sessionId, revision: added.draft.revision, confirmation: 'हाँ' },
+      first.cookie,
+    )
+    assert.equal(replay.data.recordId, saved.recordId)
+    assert.equal(replay.data.replayed, true)
+    checks++
+    const product = () =>
+      store.findByID({
+        collection: 'products',
+        id: productId,
+        user,
+        overrideAccess: false,
+        depth: 0,
+      })
+    assert.equal((await product()).stock, 18)
+    checks++
+    const bill = await store.findByID({
+      collection: 'bills',
+      id: saved.recordId,
+      user,
+      overrideAccess: false,
+      depth: 0,
+    })
+    assert.equal(bill.total, 100)
+    assert.equal(bill.customer, customerId)
+    const cross = await request(`/app-api/data/products/${productId}`, undefined, second.cookie)
+    assert.equal(cross.response.status, 404)
+    checks++
+    const crossContext = await request(
+      '/app-api/dictation/turn',
+      { sessionId, requestId: randomUUID(), turnId: randomUUID(), text: 'bill banao' },
+      second.cookie,
+    )
+    assert.equal(crossContext.response.status, 404)
+    checks++
+    const noAuth = await request('/app-api/dictation/turn', {})
+    assert.equal(noAuth.response.status, 401)
+    checks++
+    const actor = randomUUID()
+    await store.createProfile('superadmins', actor, {
+      name: 'Disposable admin',
+      email: `${actor}@example.invalid`,
+      active: true,
+    })
+    await store.create({
+      collection: 'platform-integrations',
+      overrideAccess: true,
+      data: {
+        provider: 'whatsapp',
+        capability: 'whatsapp',
+        model: '',
+        enabled: true,
+        isDefault: true,
+      },
+    })
+    await store.transaction(async (tx) =>
+      saveProviderCredentials(
+        'whatsapp',
+        {
+          WHATSAPP_ACCESS_TOKEN: 'synthetic-no-network-token',
+          WHATSAPP_PHONE_NUMBER_ID: '1234567890',
+          WHATSAPP_WEBHOOK_VERIFY_TOKEN: 'synthetic-verify',
+          WHATSAPP_APP_SECRET: webhookSecret,
+        },
+        actor,
+        tx.getTransactionConnection(),
+      ),
+    )
+    const noConsent = await request(
+      '/app-api/whatsapp/invoice',
+      { billId: bill.id, requestId: randomUUID() },
+      first.cookie,
+    )
+    assert.equal(noConsent.data.error.code, 'OPT_IN_REQUIRED')
+    checks++
+    await store.update({
+      collection: 'customers',
+      id: customerId,
+      user,
+      overrideAccess: false,
+      data: { whatsappOptIn: true },
+    })
+    const deliveryRequest = { billId: bill.id, requestId: randomUUID() }
+    const preview = await request('/app-api/whatsapp/invoice', deliveryRequest, first.cookie)
+    assert.equal(preview.response.status, 200, JSON.stringify(preview.data))
+    assert.equal(preview.data.total, 100)
+    checks++
+    const same = await request('/app-api/whatsapp/invoice', deliveryRequest, first.cookie)
+    assert.equal(same.data.deliveryId, preview.data.deliveryId)
+    checks++
+    const invalid = await request(
+      '/app-api/whatsapp/invoice',
+      { deliveryId: preview.data.deliveryId, confirmation: 'yes' },
+      first.cookie,
+      'PUT',
+    )
+    assert.equal(invalid.response.status, 422)
+    checks++
+    let sends = 0,
+      uploads = 0
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith('/media')) {
+        uploads++
+        assert(init?.body instanceof FormData)
+        return Response.json({ id: 'synthetic-media-id' })
+      }
+      if (String(url).endsWith('/messages')) {
+        sends++
+        const earlyRaw = JSON.stringify({
+          object: 'whatsapp_business_account',
+          entry: [
+            {
+              changes: [
+                {
+                  value: {
+                    metadata: { phone_number_id: '1234567890' },
+                    statuses: [
+                      { id: 'synthetic-message-' + preview.data.deliveryId, status: 'sent' },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        })
+        const early = await httpFetch(base + '/app-api/whatsapp/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-hub-signature-256':
+              'sha256=' + createHmac('sha256', webhookSecret).update(earlyRaw).digest('hex'),
+          },
+          body: earlyRaw,
+        })
+        assert.equal(early.status, 200)
+        const value = JSON.parse(String(init?.body))
+        assert.equal(value.type, 'document')
+        assert.equal(value.document.id, 'synthetic-media-id')
+        assert(!value.document.link)
+        return Response.json({ messages: [{ id: 'synthetic-message-' + preview.data.deliveryId }] })
+      }
+      throw new Error('Unexpected outbound request')
+    }
+    try {
+      const results = await Promise.all([
+        confirmInvoiceDelivery(user, {
+          deliveryId: preview.data.deliveryId,
+          confirmation: 'send invoice',
+        }),
+        confirmInvoiceDelivery(user, {
+          deliveryId: preview.data.deliveryId,
+          confirmation: 'send invoice',
+        }),
+      ])
+      assert.equal(sends, 1)
+      assert.equal(uploads, 1)
+      assert(results.some((r) => r.status === 'accepted'))
+      checks++
+    } finally {
+      globalThis.fetch = httpFetch
+    }
+    const duplicate = await request(
+      '/app-api/whatsapp/invoice',
+      { deliveryId: preview.data.deliveryId, confirmation: 'send invoice' },
+      first.cookie,
+      'PUT',
+    )
+    assert.equal(duplicate.data.replayed, true)
+    checks++
+    const earlyStatus = await request(
+      '/app-api/whatsapp/invoice?id=' + preview.data.deliveryId,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(earlyStatus.data.status, 'sent')
+    checks++
+    const messageId = 'synthetic-message-' + preview.data.deliveryId
+    const raw = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                metadata: { phone_number_id: '1234567890' },
+                statuses: [{ id: messageId, status: 'delivered' }],
+              },
+            },
+          ],
+        },
+      ],
+    })
+    const signature = 'sha256=' + createHmac('sha256', webhookSecret).update(raw).digest('hex')
+    const webhook = await httpFetch(base + '/app-api/whatsapp/webhook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signature },
+      body: raw,
+    })
+    assert.equal(webhook.status, 200)
+    checks++
+    const status = await request(
+      '/app-api/whatsapp/invoice?id=' + preview.data.deliveryId,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(status.data.status, 'delivered')
+    checks++
+    const badWebhook = await httpFetch(base + '/app-api/whatsapp/webhook', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-hub-signature-256': 'sha256=' + '0'.repeat(64),
+      },
+      body: raw,
+    })
+    assert.equal(badWebhook.status, 401)
+    checks++
+    const crossDelivery = await request(
+      '/app-api/whatsapp/invoice?id=' + preview.data.deliveryId,
+      undefined,
+      second.cookie,
+    )
+    assert.equal(crossDelivery.response.status, 404)
+    checks++
+    const stale = await request(
+      '/app-api/whatsapp/invoice',
+      { billId: bill.id, requestId: randomUUID() },
+      first.cookie,
+    )
+    await store.update({
+      collection: 'customers',
+      id: customerId,
+      user,
+      overrideAccess: false,
+      data: { whatsappOptIn: false },
+    })
+    const revoked = await request(
+      '/app-api/whatsapp/invoice',
+      { deliveryId: stale.data.deliveryId, confirmation: 'send invoice' },
+      first.cookie,
+      'PUT',
+    )
+    assert.equal(revoked.data.error.code, 'OPT_IN_REQUIRED')
+    checks++
+    await store.update({
+      collection: 'customers',
+      id: customerId,
+      user,
+      overrideAccess: false,
+      data: { whatsappOptIn: true },
+    })
+    const uncertain = await request(
+      '/app-api/whatsapp/invoice',
+      { billId: bill.id, requestId: randomUUID() },
+      first.cookie,
+    )
+    globalThis.fetch = async () => {
+      throw new DOMException('Synthetic timeout', 'TimeoutError')
+    }
+    try {
+      await assert.rejects(
+        confirmInvoiceDelivery(user, {
+          deliveryId: uncertain.data.deliveryId,
+          confirmation: 'send invoice',
+        }),
+        /uncertain/,
+      )
+    } finally {
+      globalThis.fetch = httpFetch
+    }
+    const uncertainReplay = await request(
+      '/app-api/whatsapp/invoice',
+      { deliveryId: uncertain.data.deliveryId, confirmation: 'send invoice' },
+      first.cookie,
+      'PUT',
+    )
+    assert.equal(uncertainReplay.data.status, 'uncertain')
+    assert.equal(uncertainReplay.data.replayed, true)
+    checks++
+    const blocked = await request(
+      '/app-api/whatsapp/invoice',
+      { billId: bill.id, requestId: randomUUID() },
+      first.cookie,
+    )
+    assert.equal(blocked.data.error.code, 'DELIVERY_UNRESOLVED')
+    checks++
+    const cancelled = await command('cancel saved bill ' + bill.invoiceNumber)
+    assert.equal(cancelled.draft.operation, 'cancel_bill')
+    await confirm(cancelled.draft)
+    assert.equal((await product()).stock, 20)
+    checks++
+    await request(
+      '/app-api/voice/conversation/confirm',
+      { sessionId, revision: cancelled.draft.revision, confirmation: 'हाँ' },
+      first.cookie,
+    )
+    assert.equal((await product()).stock, 20)
+    checks++
+    // A failed replacement must restore the original invoice and its stock.
+    const original = await confirm((await command('Ramesh ke liye bill banao 2 kg sugar')).draft)
+    const originalBill = await store.findByID({
+      collection: 'bills',
+      id: original.recordId,
+      user,
+      depth: 0,
+      overrideAccess: false,
+    })
+    await command('edit bill ' + originalBill.invoiceNumber + ' discount 5')
+    const invalidReplacement = await command('chini 500 kg kar do')
+    const replacementFailure = await request(
+      '/app-api/voice/conversation/confirm',
+      { sessionId, revision: invalidReplacement.draft.revision, confirmation: 'हाँ' },
+      first.cookie,
+    )
+    assert.equal(replacementFailure.data.error.code, 'INSUFFICIENT_STOCK')
+    assert.equal(
+      (
+        await store.findByID({
+          collection: 'bills',
+          id: original.recordId,
+          user,
+          overrideAccess: false,
+          depth: 0,
+        })
+      ).paymentStatus,
+      'due',
+    )
+    assert.equal((await product()).stock, 18)
+    checks++
+    await command('cancel bill')
+    await confirm((await command('cancel saved bill ' + originalBill.invoiceNumber)).draft)
+    assert.equal((await product()).stock, 20)
+    checks++
+    const tooMuch = await command('bill banao 500 kg sugar')
+    const failed = await request(
+      '/app-api/voice/conversation/confirm',
+      { sessionId, revision: tooMuch.draft.revision, confirmation: 'हाँ' },
+      first.cookie,
+    )
+    assert.equal(failed.data.error.code, 'INSUFFICIENT_STOCK')
+    assert.equal((await product()).stock, 20)
+    checks++
+    await command('cancel bill')
+    await confirm((await command('remove stock 1 kg sugar')).draft)
+    assert.equal((await product()).stock, 19)
+    await confirm((await command('200 rupees delivery ka kharcha')).draft)
+    const expense = (await store.find({ collection: 'expenses', user, overrideAccess: false })).docs
+    assert.equal(expense.length, 1)
+    assert.equal(expense[0].amount, 200)
+    checks++
+    const start = performance.now()
+    const report = await request('/app-api/reports/summary', undefined, first.cookie)
+    assert.equal(report.data.expenses, 200)
+    assert.equal(report.data.sales, 0)
+    const reportMs = performance.now() - start
+    checks++
+    // Real parser -> scoped draft -> authenticated confirmation -> MySQL decimal persistence.
+    for (const [expression, quantity] of [
+      ['paav', 0.25],
+      ['aadha', 0.5],
+      ['sawa', 1.25],
+      ['dedh', 1.5],
+      ['paune do', 1.75],
+      ['dhai', 2.5],
+      ['sadhe teen', 3.5],
+      ['500 gram', 0.5],
+      ['0.25', 0.25],
+      ['0.5', 0.5],
+      ['1.25', 1.25],
+      ['1.5', 1.5],
+      ['1.75', 1.75],
+      ['2.5', 2.5],
+      ['3.5', 3.5],
+    ] as const) {
+      const phrase = expression === '500 gram' ? expression : `${expression} kilo`
+      const result = (await dictationTurn(
+        user,
+        { sessionId, requestId, turnId: randomUUID(), text: `bill banao ${phrase} chini` },
+        store,
+      )) as any
+      assert.equal(result.draft.data.items[0].quantity, quantity)
+      const savedFraction = await confirmDraft(
+        user,
+        sessionId!,
+        result.draft.revision,
+        'हाँ',
+        undefined,
+        store,
+      )
+      const persisted = await store.findByID({
+        collection: 'bills',
+        id: savedFraction.recordId!,
+        user,
+        overrideAccess: false,
+        depth: 0,
+      })
+      assert.equal(persisted.total, calculateBillAmounts([{ quantity, unitPrice: 50 }]).total)
+      assert.equal((await product()).stock, 19 - quantity)
+      await store.update({
+        collection: 'bills',
+        id: persisted.id,
+        user,
+        overrideAccess: false,
+        data: { paymentStatus: 'cancelled' },
+      })
+      assert.equal((await product()).stock, 19)
+      checks++
+    }
+    // Reproduce the audited legacy report read pattern versus the aggregate implementation.
+    for (let i = 0; i < 150; i++)
+      await store.create({
+        collection: 'bills',
+        user,
+        overrideAccess: false,
+        data: {
+          paymentMethod: 'credit',
+          paymentStatus: 'due',
+          items: [{ name: 'Disposable benchmark line', quantity: 1, unit: 'piece', unitPrice: 1 }],
+        },
+      })
+    const from = new Date(Date.now() - 86400000).toISOString(),
+      to = new Date(Date.now() + 1000).toISOString()
+    const legacySamples: number[] = [],
+      aggregateSamples: number[] = []
+    let legacyRows = 0
+    for (let i = 0; i < 5; i++) {
+      const before = performance.now()
+      const [bills] = await getPool().query<any[]>(
+        "SELECT * FROM dukaan_bills WHERE shop=? AND createdAt>=? AND createdAt<=? AND paymentStatus<>'cancelled'",
+        [owner.shop, from, to],
+      )
+      for (const row of bills)
+        await getPool().query('SELECT * FROM dukaan_bill_items WHERE bill=? ORDER BY position', [
+          row.id,
+        ])
+      await getPool().query(
+        'SELECT * FROM dukaan_expenses WHERE shop=? AND expenseDate>=? AND expenseDate<=?',
+        [owner.shop, from, to],
+      )
+      legacySamples.push(performance.now() - before)
+      legacyRows = bills.length
+      const after = performance.now()
+      const aggregate = await store.reportSummary(user, from, to)
+      aggregateSamples.push(performance.now() - after)
+      assert.equal(aggregate.sales, 150)
+      assert.equal(aggregate.billCount, 150)
+      assert.equal(aggregate.expenses, 200)
+    }
+    const insight = await store.businessInsights(user, from, to)
+    assert.equal(insight.sales, 150)
+    assert.equal(insight.billCount, 150)
+    assert.equal(insight.expenses, 200)
+    assert.equal(insight.collections, 0)
+    assert.equal(insight.topProducts[0].sales, 150)
+    checks++
+    const median = (samples: number[]) => Number([...samples].sort((a, b) => a - b)[2].toFixed(2))
+    await writeFile(
+      'docs/VOICE_PERFORMANCE_RESULTS.json',
+      JSON.stringify(
+        {
+          disposable: true,
+          fixtureBills: legacyRows,
+          samples: 5,
+          baseline: 'audited legacy row-read and per-invoice hydration query pattern',
+          legacyMedianMs: median(legacySamples),
+          aggregateMedianMs: median(aggregateSamples),
+          legacyQueries: legacyRows + 2,
+          aggregateQueries: 4,
+          providerLatencyMeasured: false,
+        },
+        null,
+        2,
+      ) + '\n',
+    )
+    const values = {
+      httpChecks: checks,
+      reportHttpMs: Number(reportMs.toFixed(2)),
+      realMetaRequests: 0,
+      disposable: true,
+    }
+    await writeFile('docs/VOICE_HTTP_RESULTS.json', JSON.stringify(values, null, 2) + '\n')
+    console.log('HTTP_ACCEPTANCE', JSON.stringify(values))
+  } finally {
+    globalThis.fetch = httpFetch
+    await getPool().end()
+  }
+})

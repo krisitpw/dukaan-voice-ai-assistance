@@ -5,7 +5,8 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import type { Config } from '@/payload-types'
 import { getPool, transaction } from './database'
 import { ApiError } from '../api-error'
-import { calculateBillAmounts } from '../bill-calculations'
+import { timed } from '../performance'
+import { calculateBillAmounts, sumDecimalAmounts } from '../bill-calculations'
 import {
   schemas,
   tables,
@@ -115,6 +116,9 @@ function compile(c: Collection, where: Where | undefined, args: unknown[], level
           throw new ApiError(422, 'INVALID_FILTER', 'Invalid values.')
         pieces.push(`${column} IN (${value.map(() => '?').join(',')})`)
         args.push(...value.map((v) => parameter(field, v)))
+      } else if (operator === 'starts_with') {
+        pieces.push(`${column} LIKE ?`)
+        args.push(String(value).replace(/[\\%_]/g, '\\$&') + '%')
       } else if (operator === 'contains') {
         pieces.push(`LOCATE(?, ${column}) > 0`)
         args.push(String(value))
@@ -239,12 +243,12 @@ export class MySQLStore {
     }
   }
   private async rows(sql: string, args: unknown[] = []) {
-    const [rows] = await this.db.query<RowDataPacket[]>(sql, args)
+    const [rows] = await timed('db', () => this.db.query<RowDataPacket[]>(sql, args))
     return rows as Data[]
   }
   private async write(sql: string, args: unknown[]) {
     try {
-      await this.db.query(sql, args)
+      await timed('db', () => this.db.query(sql, args))
     } catch (e) {
       dbError(e)
     }
@@ -256,13 +260,21 @@ export class MySQLStore {
     internal: boolean,
   ) {
     const docs = rows.map(normalized)
+    const billLines = new Map<string, Data[]>()
+    if (c === 'bills' && docs.length) {
+      const lines = await this.rows(
+        `SELECT * FROM dukaan_bill_items WHERE bill IN (${docs.map(() => '?').join(',')}) ORDER BY bill,position`,
+        docs.map((doc) => doc.id),
+      )
+      for (const line of lines) {
+        const key = String(line.bill)
+        const list = billLines.get(key) || []
+        list.push(normalized(line))
+        billLines.set(key, list)
+      }
+    }
     for (const doc of docs) {
-      if (c === 'bills')
-        doc.items = (
-          await this.rows('SELECT * FROM dukaan_bill_items WHERE bill=? ORDER BY position', [
-            doc.id,
-          ])
-        ).map(normalized)
+      if (c === 'bills') doc.items = billLines.get(String(doc.id)) || []
       if (!internal && c === 'users') delete doc.firebaseUid
       if (depth > 0)
         for (const [field, target] of Object.entries(relationships[c] || {}) as [
@@ -595,6 +607,16 @@ export class MySQLStore {
         )
       } else {
         id = await store.insert(c, data)
+        if (c === 'products' && Number(data.stock) > 0) {
+          await store.insert('inventory-movements', {
+            shop,
+            product: id,
+            quantity: Number(data.stock),
+            type: 'purchase',
+            reason: 'Opening stock',
+            bill: null,
+          })
+        }
         if (c === 'payments' && data.bill) await store.reconcileBill(String(data.bill))
       }
       return store.findByID({ collection: c, id, overrideAccess: true, depth: o.depth ?? 0 })
@@ -671,6 +693,17 @@ export class MySQLStore {
               'PAYMENT_WORKFLOW',
               'Record a payment to change bill payment status.',
             )
+          const linked = await store.count({
+            collection: 'payments',
+            where: { bill: { equals: String(o.id) } },
+            overrideAccess: true,
+          })
+          if ((before as unknown as Data).paymentStatus !== 'due' || linked.totalDocs)
+            throw new ApiError(
+              409,
+              'PAYMENT_WORKFLOW',
+              'Only unpaid invoices without payment entries can be cancelled. Resolve payments through the ledger first.',
+            )
           const items = (before as unknown as { items: Data[] }).items
           for (const item of items)
             if (item.product)
@@ -695,6 +728,23 @@ export class MySQLStore {
         await store.validateRelations(c, data, shop)
         if (
           c === 'products' &&
+          input.unit !== undefined &&
+          input.unit !== (before as unknown as Data).unit
+        ) {
+          const history = await store.count({
+            collection: 'inventory-movements',
+            overrideAccess: true,
+            where: { product: { equals: String(o.id) } },
+          })
+          if (Number((before as unknown as Data).stock) !== 0 || history.totalDocs)
+            throw new ApiError(
+              409,
+              'UNIT_IN_USE',
+              'A product with stock history cannot change its stock unit. Create a separate SKU instead.',
+            )
+        }
+        if (
+          c === 'products' &&
           o.overrideAccess !== true &&
           input.stock !== undefined &&
           Number(input.stock) !== Number((before as unknown as Data).stock)
@@ -712,6 +762,107 @@ export class MySQLStore {
       }
       return store.findByID({ collection: c, id: o.id, overrideAccess: true, depth: o.depth ?? 0 })
     })
+  }
+  async reportSummary(user: Actor, from: string, to: string) {
+    scope({ collection: 'bills', user, overrideAccess: false }, 'read')
+    const shop = ownShop(user)
+    const [sales, expenses, saleDays, expenseDays] = await Promise.all([
+      this.rows(
+        "SELECT COALESCE(SUM(total),0) AS sales,COALESCE(SUM(balanceDue),0) AS dues,COUNT(*) AS billCount FROM dukaan_bills WHERE shop=? AND createdAt>=? AND createdAt<=? AND paymentStatus<>'cancelled'",
+        [shop, from, to],
+      ),
+      this.rows(
+        'SELECT COALESCE(SUM(amount),0) AS expenses FROM dukaan_expenses WHERE shop=? AND expenseDate>=? AND expenseDate<=?',
+        [shop, from, to],
+      ),
+      this.rows(
+        "SELECT DATE(DATE_ADD(createdAt, INTERVAL 330 MINUTE)) AS date,SUM(total) AS sales FROM dukaan_bills WHERE shop=? AND createdAt>=? AND createdAt<=? AND paymentStatus<>'cancelled' GROUP BY DATE(DATE_ADD(createdAt, INTERVAL 330 MINUTE))",
+        [shop, from, to],
+      ),
+      this.rows(
+        'SELECT DATE(DATE_ADD(expenseDate, INTERVAL 330 MINUTE)) AS date,SUM(amount) AS expenses FROM dukaan_expenses WHERE shop=? AND expenseDate>=? AND expenseDate<=? GROUP BY DATE(DATE_ADD(expenseDate, INTERVAL 330 MINUTE))',
+        [shop, from, to],
+      ),
+    ])
+    const daily = new Map<string, { date: string; sales: number; expenses: number }>()
+    const key = (value: unknown) =>
+      value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10)
+    for (
+      let day = Date.parse(
+        new Date(Date.parse(from) + 330 * 60000).toISOString().slice(0, 10) + 'T00:00:00Z',
+      );
+      day <=
+      Date.parse(new Date(Date.parse(to) + 330 * 60000).toISOString().slice(0, 10) + 'T00:00:00Z');
+      day += 86400000
+    ) {
+      const date = new Date(day).toISOString().slice(0, 10)
+      daily.set(date, { date, sales: 0, expenses: 0 })
+    }
+    for (const row of saleDays) {
+      const day = daily.get(key(row.date))
+      if (day) day.sales = Number(row.sales)
+    }
+    for (const row of expenseDays) {
+      const day = daily.get(key(row.date))
+      if (day) day.expenses = Number(row.expenses)
+    }
+    const amount = Number(sales[0].sales),
+      cost = Number(expenses[0].expenses),
+      count = Number(sales[0].billCount)
+    return {
+      range: { from, to },
+      sales: amount,
+      expenses: cost,
+      dues: Number(sales[0].dues),
+      billCount: count,
+      averageBill: count ? amount / count : 0,
+      grossProfit: sumDecimalAmounts([amount, -cost]),
+      salesLessExpenses: sumDecimalAmounts([amount, -cost]),
+      daily: [...daily.values()],
+    }
+  }
+  async businessInsights(user: Actor, from: string, to: string) {
+    scope({ collection: 'bills', user, overrideAccess: false }, 'read')
+    const shop = ownShop(user)
+    const [summary, initial, payments, lowStock, lowCount, topProducts] = await Promise.all([
+      this.reportSummary(user, from, to),
+      this.rows(
+        `SELECT COALESCE(SUM(GREATEST(0,b.total-b.balanceDue-COALESCE(p.allocated,0))),0) AS amount
+        FROM dukaan_bills b LEFT JOIN (SELECT bill,SUM(CASE WHEN direction='refunded' THEN -amount ELSE amount END) AS allocated FROM dukaan_payments WHERE shop=? AND bill IS NOT NULL GROUP BY bill) p ON p.bill=b.id
+        WHERE b.shop=? AND b.createdAt>=? AND b.createdAt<=? AND b.paymentStatus<>'cancelled'`,
+        [shop, shop, from, to],
+      ),
+      this.rows(
+        "SELECT COALESCE(SUM(CASE WHEN direction='refunded' THEN -amount ELSE amount END),0) AS amount FROM dukaan_payments WHERE shop=? AND paidAt>=? AND paidAt<=?",
+        [shop, from, to],
+      ),
+      this.rows(
+        'SELECT name,stock,unit FROM dukaan_products WHERE shop=? AND active=1 AND stock<=lowStockAt ORDER BY name,id LIMIT 100',
+        [shop],
+      ),
+      this.rows(
+        'SELECT COUNT(*) AS count FROM dukaan_products WHERE shop=? AND active=1 AND stock<=lowStockAt',
+        [shop],
+      ),
+      this.rows(
+        "SELECT i.name,i.unit,SUM(i.quantity) AS quantity,SUM(i.total) AS sales FROM dukaan_bill_items i JOIN dukaan_bills b ON b.id=i.bill WHERE b.shop=? AND b.createdAt>=? AND b.createdAt<=? AND b.paymentStatus<>'cancelled' GROUP BY i.name,i.unit ORDER BY sales DESC,i.name LIMIT 5",
+        [shop, from, to],
+      ),
+    ])
+    // SQL DECIMAL performs aggregation; use the shared decimal layer for combining amounts.
+    const received = sumDecimalAmounts([String(initial[0].amount), String(payments[0].amount)])
+    return {
+      ...summary,
+      collections: received,
+      lowStock,
+      lowStockCount: Number(lowCount[0].count),
+      topProducts: topProducts.map((row) => ({
+        name: String(row.name),
+        unit: String(row.unit),
+        quantity: Number(row.quantity),
+        sales: Number(row.sales),
+      })),
+    }
   }
   async exportSnapshot(user: Actor) {
     scope({ collection: 'products', user }, 'read')

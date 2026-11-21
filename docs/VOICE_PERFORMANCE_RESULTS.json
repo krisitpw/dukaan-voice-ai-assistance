@@ -1,0 +1,11 @@
+{
+  "disposable": true,
+  "fixtureBills": 150,
+  "samples": 5,
+  "baseline": "audited legacy row-read and per-invoice hydration query pattern",
+  "legacyMedianMs": 17.93,
+  "aggregateMedianMs": 0.78,
+  "legacyQueries": 152,
+  "aggregateQueries": 4,
+  "providerLatencyMeasured": false
+}

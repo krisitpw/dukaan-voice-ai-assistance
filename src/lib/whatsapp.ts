@@ -66,3 +66,38 @@ export async function checkWhatsAppAccount(token: string, phoneId: string) {
       'WhatsApp account access verified. This does not send a message or verify webhook delivery.',
   }
 }
+
+export const whatsappStatusRank: Record<string, number> = {
+  accepted: 0,
+  sent: 1,
+  failed: 2,
+  delivered: 3,
+  read: 4,
+}
+export function advanceWhatsAppStatus(current: string, next: string) {
+  return Object.hasOwn(whatsappStatusRank, next) &&
+    whatsappStatusRank[next] >= (whatsappStatusRank[current] ?? -1)
+    ? next
+    : current
+}
+export async function recordWhatsAppReceipt(
+  messageId: string,
+  phoneId: string,
+  status: string,
+  errorCode: string | null,
+) {
+  if (!['sent', 'delivered', 'read', 'failed'].includes(status)) return
+  const { getPool } = await import('./mysql/database')
+  const db = getPool(),
+    rank = whatsappStatusRank[status]
+  const order =
+    "CASE status WHEN 'accepted' THEN 0 WHEN 'sent' THEN 1 WHEN 'failed' THEN 2 WHEN 'delivered' THEN 3 WHEN 'read' THEN 4 ELSE -1 END"
+  await db.execute(
+    `INSERT INTO dukaan_whatsapp_receipts (providerMessageId,phoneNumberId,status,errorCode,updatedAt) VALUES (?,?,?,?,UTC_TIMESTAMP(3)) ON DUPLICATE KEY UPDATE errorCode=IF(${order}<=?,VALUES(errorCode),errorCode),status=IF(${order}<=?,VALUES(status),status),updatedAt=UTC_TIMESTAMP(3)`,
+    [messageId, phoneId, status, errorCode, rank, rank],
+  )
+  await db.execute(
+    `UPDATE dukaan_whatsapp_messages SET status=?,errorCode=?,updatedAt=UTC_TIMESTAMP(3) WHERE providerMessageId=? AND phoneNumberId=? AND ${order}<=?`,
+    [status, errorCode, messageId, phoneId, rank],
+  )
+}

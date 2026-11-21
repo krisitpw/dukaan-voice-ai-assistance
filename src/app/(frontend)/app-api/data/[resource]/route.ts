@@ -1,5 +1,6 @@
 import { getStore, type Where } from '@/lib/mysql/store'
 import { ApiError, errorResponse, readJson, requireAppUser } from '@/lib/app-auth'
+import { shopOf } from '@/lib/voice/repository'
 import { writeAudit } from '@/lib/audit'
 import { enforceRateLimit } from '@/lib/rate-limit'
 
@@ -68,7 +69,7 @@ export async function GET(request: Request, context: RouteContext<'/app-api/data
                 ? ['invoiceNumber', 'customerName']
                 : []
       if (fields.length)
-        filters.push({ or: fields.map((field) => ({ [field]: { contains: search } })) })
+        filters.push({ or: fields.map((field) => ({ [field]: { starts_with: search } })) })
     }
     const status = url.searchParams.get('status')
     if (resource === 'bills' && status) {
@@ -125,13 +126,23 @@ export async function POST(request: Request, context: RouteContext<'/app-api/dat
     if (!Object.keys(data).length)
       throw new ApiError(422, 'VALIDATION_ERROR', 'No supported fields were provided.')
     const payload = await getStore()
-    const doc = await payload.create({
-      collection: resource,
-      data,
-      user,
-      overrideAccess: false,
-    } as never)
-    await writeAudit({ user, action: 'create', resource, resourceId: doc.id, request })
+    const doc = await payload.withShopLock(shopOf(user), async (tx) => {
+      const saved = await tx.create({
+        collection: resource,
+        data,
+        user,
+        overrideAccess: false,
+      } as never)
+      await writeAudit({
+        store: tx,
+        user,
+        action: 'create',
+        resource,
+        resourceId: saved.id,
+        request,
+      })
+      return saved
+    })
     return Response.json({ ok: true, doc }, { status: 201 })
   } catch (error) {
     return errorResponse(error)

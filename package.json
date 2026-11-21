@@ -25,7 +25,10 @@
     "test:voice-actions": "node --conditions=react-server --import tsx --test tests/voice-actions.test.ts",
     "test:voice-recovery": "node --conditions=react-server --import tsx --test tests/voice-recovery.test.ts",
     "test:voice-transcripts": "node --experimental-test-module-mocks --import tsx --test tests/voice-transcripts.test.tsx",
-    "test:voice-ui": "node --import tsx --test tests/voice-ui.test.tsx"
+    "test:voice-ui": "node --import tsx --test tests/voice-ui.test.tsx",
+    "test:voice-command-understanding": "node --experimental-test-module-mocks --conditions=react-server --import tsx --test tests/voice-command-understanding.test.ts",
+    "test:voice-quantity": "node --import tsx --test tests/voice-quantity.test.ts",
+    "test:disposable": "node --conditions=react-server --import tsx scripts/test-disposable.ts"
   },
   "dependencies": {
     "@payloadcms/figma": "1.0.0-beta.1",

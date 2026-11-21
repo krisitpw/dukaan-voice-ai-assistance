@@ -3,7 +3,7 @@ import { Icon, type IconName } from './ShopIcon'
 import { useEffect, useState } from 'react'
 import type { Customer } from '@/payload-types'
 import ShopAccount from '../ShopAccount'
-import { shopAPI, useAll, input, button, Field, ErrorBox, Modal, download } from './client'
+import { shopAPI, useChoices, input, button, Field, ErrorBox, Modal, download } from './client'
 import { money } from '@/lib/shop-utils'
 import { clearLocalData } from '@/lib/offline-store'
 function InvoiceSettings() {
@@ -88,7 +88,8 @@ export function WhatsAppSettings() {
     [error, setError] = useState(''),
     [reply, setReply] = useState(''),
     [busy, setBusy] = useState(false)
-  const customers = useAll('customers')
+  const [customerSearch, setCustomerSearch] = useState('')
+  const customers = useChoices('customers', customerSearch, [customer])
   useEffect(() => {
     shopAPI('/app-api/whatsapp/status')
       .then(setData)
@@ -131,6 +132,13 @@ export function WhatsAppSettings() {
               }
             }}
           >
+            <Field label="Search customers">
+              <input
+                className={input}
+                value={customerSearch}
+                onChange={(e) => setCustomerSearch(e.target.value)}
+              />
+            </Field>
             <Field label="Customer">
               <select
                 className={input}

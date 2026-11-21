@@ -18,10 +18,16 @@ export function useRecordUpdates(onChange: () => void) {
     return () => window.removeEventListener('dukaan-records-changed', update)
   }, [])
 }
-export async function shopAPI<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
+export async function shopAPI<T = any>(
+  path: string,
+  body?: unknown,
+  method?: string,
+  signal?: AbortSignal,
+): Promise<T> {
   const response = await fetch(path, {
     method: method || (body ? 'POST' : 'GET'),
     cache: 'no-store',
+    signal,
     ...(body
       ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       : {}),
@@ -52,11 +58,17 @@ export function useList<C extends Resource>(resource: C, query = '', page = 1) {
   useRecordUpdates(refresh)
   useEffect(() => {
     let current = true
+    const controller = new AbortController()
     setLoading(true)
     setError('')
     setOffline(false)
     setData({ docs: [], totalDocs: 0, totalPages: 1 })
-    shopAPI(`/app-api/data/${resource}?limit=20&page=${page}&${query}`)
+    shopAPI(
+      `/app-api/data/${resource}?limit=20&page=${page}&${query}`,
+      undefined,
+      'GET',
+      controller.signal,
+    )
       .then(async (result) => {
         if (!current) return
         setData(result)
@@ -78,6 +90,7 @@ export function useList<C extends Resource>(resource: C, query = '', page = 1) {
       })
     return () => {
       current = false
+      controller.abort()
     }
   }, [resource, query, page, version])
   return { ...data, loading, error, offline, refresh }
@@ -90,13 +103,17 @@ export function useAll<C extends Resource>(resource: C) {
   useRecordUpdates(refresh)
   useEffect(() => {
     let current = true
+    const controller = new AbortController()
     void (async () => {
       try {
         const docs: RecordFor<C>[] = []
         let page = 1
-        while (true) {
+        while (current) {
           const result = await shopAPI(
             `/app-api/data/${resource}?limit=100&page=${page}&sort=${resource === 'products' || resource === 'customers' ? 'name' : '-createdAt'}`,
+            undefined,
+            'GET',
+            controller.signal,
           )
           docs.push(...result.docs)
           if (!result.hasNextPage) break
@@ -109,6 +126,7 @@ export function useAll<C extends Resource>(resource: C) {
     })()
     return () => {
       current = false
+      controller.abort()
     }
   }, [resource, version])
   return { records, error, refresh }
@@ -370,3 +388,62 @@ export const secondaryButton =
 export const tabs = 'inline-flex flex-wrap gap-1 rounded-xl bg-[#edf2ef] p-1'
 export const tab = (active: boolean) =>
   `rounded-lg px-4 py-2 text-[11px] font-bold transition ${active ? 'bg-white text-[var(--green-dark)] shadow-sm' : 'text-[var(--muted)] hover:text-[var(--green-dark)]'}`
+
+/** Bounded, cancellable server-side choices; selected records survive a changed search. */
+export function useChoices<C extends 'products' | 'customers'>(
+  resource: C,
+  search: string,
+  selectedIds: string[] = [],
+  enabled = true,
+) {
+  const [records, setRecords] = useState<RecordFor<C>[]>([]),
+    [error, setError] = useState(''),
+    [version, setVersion] = useState(0)
+  const key = JSON.stringify([...new Set(selectedIds.filter(Boolean))].sort())
+  useRecordUpdates(() => setVersion((v) => v + 1))
+  useEffect(() => {
+    if (!enabled) {
+      setRecords([])
+      return
+    }
+    let current = true
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      void shopAPI(
+        `/app-api/data/${resource}?limit=30&sort=name&search=${encodeURIComponent(search)}`,
+        undefined,
+        'GET',
+        controller.signal,
+      )
+        .then(async (result) => {
+          const docs = result.docs as RecordFor<C>[]
+          const missing = (JSON.parse(key) as string[]).filter(
+            (id) => !docs.some((doc) => doc.id === id),
+          )
+          const selected = await Promise.all(
+            missing.map((id) =>
+              shopAPI(
+                `/app-api/data/${resource}/${encodeURIComponent(id)}`,
+                undefined,
+                'GET',
+                controller.signal,
+              ).then((result) => result.doc as RecordFor<C>),
+            ),
+          )
+          if (current) {
+            setRecords([...docs, ...selected])
+            setError('')
+          }
+        })
+        .catch((e) => {
+          if (current && e.name !== 'AbortError') setError(e.message)
+        })
+    }, 200)
+    return () => {
+      current = false
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [resource, search, key, version, enabled])
+  return { records, error }
+}

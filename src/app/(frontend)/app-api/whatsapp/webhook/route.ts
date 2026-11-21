@@ -1,5 +1,5 @@
 import { resolveCredential } from '@/lib/provider-credentials'
-import { validWebhookSignature, validVerifyToken } from '@/lib/whatsapp'
+import { validWebhookSignature, validVerifyToken, recordWhatsAppReceipt } from '@/lib/whatsapp'
 import { getPool } from '@/lib/mysql/database'
 import { ApiError, errorResponse } from '@/lib/app-auth'
 export async function GET(request: Request) {
@@ -51,18 +51,13 @@ export async function POST(request: Request) {
             !['sent', 'delivered', 'read', 'failed'].includes(event.status)
           )
             continue
-          const ranks: Record<string, number> = { sent: 1, delivered: 2, read: 3, failed: 1 }
-          await getPool().execute(
-            "UPDATE dukaan_whatsapp_messages SET status=?,errorCode=?,updatedAt=UTC_TIMESTAMP(3) WHERE providerMessageId=? AND phoneNumberId=? AND CASE status WHEN 'accepted' THEN 0 WHEN 'sent' THEN 1 WHEN 'failed' THEN 1 WHEN 'delivered' THEN 2 WHEN 'read' THEN 3 ELSE 0 END <= ?",
-            [
-              event.status,
-              typeof event.errors?.[0]?.code === 'number'
-                ? String(event.errors[0].code).slice(0, 32)
-                : null,
-              event.id,
-              phoneId,
-              ranks[event.status],
-            ],
+          await recordWhatsAppReceipt(
+            event.id,
+            phoneId,
+            event.status,
+            typeof event.errors?.[0]?.code === 'number'
+              ? String(event.errors[0].code).slice(0, 32)
+              : null,
           )
           received++
         }

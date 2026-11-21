@@ -5,7 +5,12 @@ import { money, quantityInUnit } from '../shop-utils'
 import { getStore, type MySQLStore, type Where } from '../mysql/store'
 import type { VoiceUser, Conversation, Draft } from './repository'
 import { parseVoicePrice, parseVoiceQuantity } from './quantity'
-import { draftMissing, fieldsForDraft, recordChangesSchema, voiceResources } from './action-fields'
+import {
+  draftMissing,
+  parseDraftFields,
+  recordChangesSchema,
+  voiceResources,
+} from './action-fields'
 import { voiceScreens, type VoiceNavigation } from './navigation'
 import { extendedCommand } from './extended-commands'
 import { calculateBillAmounts } from '../bill-calculations'
@@ -43,10 +48,13 @@ export const commandSchema = z
       'update_draft',
       'request_save',
       'cancel_draft',
+      'cancel_bill',
+      'send_bill_whatsapp',
     ]),
     response: z.string().max(1000).optional(),
     query: z.string().max(180).optional(),
     customerName: z.string().max(140).optional(),
+    customApproved: z.boolean().default(false),
     screen: z.enum(voiceScreens).optional(),
     resource: z.enum(voiceResources).optional(),
     fields: recordChangesSchema.optional(),
@@ -80,6 +88,7 @@ export type CommandResult = {
   draft?: Draft | null
   navigation?: VoiceNavigation | 'bills'
   data?: unknown
+  deliveryBillId?: string
   confirmationRequested?: boolean
 }
 function checkBillDraft(draft: Draft) {
@@ -98,8 +107,20 @@ export async function runCommand(
     find = <C extends 'products' | 'customers' | 'bills' | 'expenses' | 'payments'>(
       collection: C,
       where: Where = {},
-    ) =>
-      store.find({
+    ) => {
+      if (collection === 'products' && !Object.keys(where).length) {
+        const keys = input.items.map((item) => item.name).filter(Boolean)
+        if (input.query) keys.push(input.query)
+        if (keys.length)
+          where = {
+            or: keys.flatMap((key) => [
+              { name: { equals: key } },
+              { name: { equals: productKey(key) } },
+              { sku: { equals: key } },
+            ]),
+          }
+      }
+      return store.find({
         collection,
         pagination: false,
         limit: 100,
@@ -108,8 +129,15 @@ export async function runCommand(
         overrideAccess: false,
         depth: 0,
       })
+    }
   const extended = await extendedCommand(user, input, context, store)
   if (extended) return extended
+  if (input.action === 'add_custom_item' && !input.customApproved)
+    return {
+      response:
+        'यह कैटलॉग का सामान नहीं है। कस्टम नाम, मात्रा और कीमत की स्पष्ट मंजूरी दें; फिर बिल की समीक्षा करके सेव करें।',
+      draft: context.draft,
+    }
   if (input.action !== 'edit_record') context.pendingEdit = undefined
   if (
     context.draft &&
@@ -178,7 +206,19 @@ export async function runCommand(
       data: docs.slice(0, 20),
     }
   }
-  const customers = await find('customers')
+  const customerQuery = input.customerName || input.query || ''
+  const customers = customerQuery
+    ? await find('customers', {
+        or: [
+          {
+            name: {
+              [input.action === 'search_customer' ? 'starts_with' : 'equals']: customerQuery,
+            },
+          },
+          { phone: { equals: customerQuery } },
+        ],
+      })
+    : { docs: [] as any[] }
   const name = input.customerName || input.query || '',
     matches = customers.docs.filter((customer) => {
       const normalizedName = name.normalize('NFKC').trim().toLowerCase()
@@ -494,9 +534,7 @@ export async function runCommand(
         category: context.draft?.data.category || 'other',
         expenseDate: context.draft?.data.expenseDate || new Date().toISOString(),
         paymentMethod: context.draft?.data.paymentMethod || 'cash',
-        ...fieldsForDraft({ resource: 'expenses' })
-          .strict()
-          .parse(input.fields || {}),
+        ...parseDraftFields({ resource: 'expenses' }, input.fields || {}),
       },
       missing: input.amount ? [] : ['खर्च कितने रुपये का है?'],
       revision: ++context.revision,
@@ -518,9 +556,7 @@ export async function runCommand(
         direction: 'received',
         paidAt: new Date().toISOString(),
         reference: 'Voice reviewed payment',
-        ...fieldsForDraft({ resource: 'payments' })
-          .strict()
-          .parse(input.fields || {}),
+        ...parseDraftFields({ resource: 'payments' }, input.fields || {}),
       },
       missing,
       revision: ++context.revision,

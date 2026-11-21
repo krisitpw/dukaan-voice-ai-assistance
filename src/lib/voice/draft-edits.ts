@@ -1,13 +1,12 @@
 import { ApiError } from '../api-error'
 import type { Draft } from './repository'
-import { draftSchemas, fieldsForDraft } from './action-fields'
+import { draftSchemas, fieldsForDraft, parseDraftFields } from './action-fields'
 export function applyDraftEdits(draft: Draft, edits: unknown) {
-  const changes = fieldsForDraft(draft).strict().parse(edits)
+  const changes = parseDraftFields(draft, edits)
   const merged = { ...draft.data, ...changes }
-  const schema =
-    draft.operation === 'update'
-      ? fieldsForDraft(draft).strict()
-      : draftSchemas[draft.resource].strict()
+  const schema = ['update', 'cancel_bill'].includes(draft.operation || '')
+    ? fieldsForDraft(draft).strict()
+    : draftSchemas[draft.resource].strict()
   const data = schema.parse(merged)
   if (
     draft.resource === 'bills' &&

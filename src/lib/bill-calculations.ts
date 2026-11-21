@@ -52,3 +52,8 @@ export function calculateBillAmounts(
     total: output(total),
   }
 }
+
+/** Sum signed stored four-place amounts without binary floating-point accumulation. */
+export function sumDecimalAmounts(values: ReadonlyArray<DecimalInput>) {
+  return output(values.reduce<bigint>((total, value) => total + units(value), 0n))
+}

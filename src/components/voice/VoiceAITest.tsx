@@ -11,6 +11,7 @@ import {
 } from './rtc-client'
 import { playSpeechStream } from './stream-playback'
 import DraftReview from './DraftReview'
+import InvoiceDeliveryReview from './InvoiceDeliveryReview'
 import AIAvatar, { type AvatarState } from './AIAvatar'
 import LiveTranscript from './LiveTranscript'
 import AIResponse from './AIResponse'
@@ -20,6 +21,7 @@ import SessionRecoveryNotice from './SessionRecoveryNotice'
 import { BillEditor } from '../shop/InvoiceModules'
 import type { BillEditorValues } from '../shop/InvoiceModules'
 import { money } from '@/lib/shop-utils'
+import { calculateBillAmounts } from '@/lib/bill-calculations'
 import { isExplicitConfirmation, v3Voices, v4Voices } from '@/lib/voice/catalog'
 import {
   comparisonSentences,
@@ -103,6 +105,9 @@ export default function VoiceAITest({
         text: command,
       })
       if (!alive.current) return
+      if (result.deliveryBillId) setDeliveryBillId(result.deliveryBillId)
+      if (!result.deliveryBillId && result.navigation && typeof result.navigation === 'object')
+        onNavigate?.(result.navigation.screen, result.navigation.id)
       setDictationId(result.sessionId)
       setDictationDraft(result.draft || null)
       setDictationMessages((previous) => [
@@ -123,7 +128,7 @@ export default function VoiceAITest({
       if (alive.current) setDictationBusy(false)
     }
   }
-  async function saveDictation(values?: BillEditorValues) {
+  async function saveDictation(values?: BillEditorValues | Record<string, unknown>) {
     if (!dictationId || !dictationDraft || dictationLock.current) return
     dictationLock.current = true
     setDictationBusy(true)
@@ -136,7 +141,7 @@ export default function VoiceAITest({
         ...(values ? { edits: values } : {}),
       })
       if (!alive.current) return
-      setDictationDraft(null)
+      setDictationDraft(result.draft || null)
       setDictationMessages((previous) => [
         ...previous,
         { role: 'assistant', text: result.message || 'Saved. No duplicate was created.' },
@@ -166,7 +171,7 @@ export default function VoiceAITest({
         'DELETE',
       )
       if (!alive.current) return
-      setDictationDraft(null)
+      setDictationDraft(result.draft || null)
       setDictationMessages((previous) => [...previous, { role: 'assistant', text: result.message }])
     } catch (failure) {
       if (alive.current) setDictationError((failure as Error).message)
@@ -196,6 +201,8 @@ export default function VoiceAITest({
   const [usageLimited, setUsageLimited] = useState(false),
     [manualBill, setManualBill] = useState(false),
     [planOpen, setPlanOpen] = useState(false)
+  const [deliveryBillId, setDeliveryBillId] = useState<string | null>(null)
+  const [clientConnected, setClientConnected] = useState(false)
   const [assistantReply, setAssistantReply] = useState('')
   const [recoverSessionId, setRecoverSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([]),
@@ -277,8 +284,19 @@ export default function VoiceAITest({
       setSeconds(Math.floor((performance.now() - began.current) / 1000))
       if (Date.now() > Date.parse(session.expiresAt)) void end(false)
     }, 1000)
+    const statusAbort = new AbortController()
+    let polling = false,
+      lastPoll = 0
     const poll = setInterval(() => {
-      void shopAPI(`/app-api/voice/session/status?sessionId=${session.sessionId}`)
+      if (polling || (document.hidden && Date.now() - lastPoll < 15000)) return
+      polling = true
+      lastPoll = Date.now()
+      void shopAPI(
+        `/app-api/voice/session/status?sessionId=${session.sessionId}`,
+        undefined,
+        'GET',
+        statusAbort.signal,
+      )
         .then((result) => {
           if (active.current?.sessionId !== session.sessionId) return
           presentResult(result)
@@ -304,7 +322,12 @@ export default function VoiceAITest({
           )
             void end(false)
         })
-        .catch((e) => setError(e.message))
+        .catch((e) => {
+          if (e.name !== 'AbortError') setError(e.message)
+        })
+        .finally(() => {
+          polling = false
+        })
     }, 5000)
     const renew = setInterval(() => {
       void rtc.current
@@ -314,16 +337,22 @@ export default function VoiceAITest({
     return () => {
       clearInterval(tick)
       clearInterval(poll)
+      statusAbort.abort()
       clearInterval(renew)
     }
   }, [session?.sessionId])
   function presentResult(result: {
+    deliveryBillId?: string
     navigation?: VoiceNavigation | 'bills' | null
     draft?: Draft | null
     response?: string
     lastResponse?: string | null
   }) {
     if (!embedded) return
+    if (result.deliveryBillId) {
+      setDeliveryBillId(result.deliveryBillId)
+      return
+    }
     const navigation = result.navigation
     const key = typeof navigation === 'string' ? navigation : navigation?.requestId
     if (navigation && key && key !== lastNavigation.current) {
@@ -600,6 +629,7 @@ export default function VoiceAITest({
     lastAgentText.current = ''
     setTranscripts([])
     if (!resumeId) setDraft(null)
+    setClientConnected(false)
     setAgent(false)
     setAudioReceived(false)
     setStartup(null)
@@ -671,8 +701,12 @@ export default function VoiceAITest({
           created as RTCSession,
           {
             state: (value) => {
-              if (canUpdate())
-                setStatus(value === 'CONNECTED' ? 'Listening to your command' : value)
+              if (canUpdate()) {
+                setClientConnected(value === 'CONNECTED')
+                setStatus(
+                  value === 'CONNECTED' ? 'RTC joined · waiting for microphone and agent' : value,
+                )
+              }
             },
             agent: (value) => {
               if (canUpdate()) setAgent(value)
@@ -1022,6 +1056,7 @@ export default function VoiceAITest({
       }
       epoch.current++
       setMicrophone('Stopped')
+      setClientConnected(false)
       setAgent(false)
       setSpeaking(false)
       if (stopError) {
@@ -1104,8 +1139,8 @@ export default function VoiceAITest({
         confirmation,
         ...(edits ? { edits } : {}),
       })
-      draftRef.current = null
-      setDraft(null)
+      draftRef.current = result.draft || null
+      setDraft(result.draft || null)
       setReview(false)
       const receipt = result.message || 'आपका बदलाव सेव हो गया है।'
       onRecordsChanged?.()
@@ -1126,10 +1161,10 @@ export default function VoiceAITest({
         }
         const total = Number.isFinite(Number(result.total))
           ? Number(result.total)
-          : ((latest.data.items || []) as Array<{ quantity: number; unitPrice: number }>).reduce(
-              (sum, item) => sum + Number(item.quantity || 0) * Number(item.unitPrice || 0),
-              0,
-            ) - Number(latest.data.discount || 0)
+          : calculateBillAmounts(
+              (latest.data.items || []) as BillEditorValues['items'],
+              Number(latest.data.discount || 0),
+            ).total
         const customerName = String(result.customerName || latest.data.customerName || 'आपका')
         const finalReceipt = `हो गया! ${customerName} का बिल सफलतापूर्वक बन गया है। कुल राशि ${money(Math.max(0, total))} है।`
         append('assistant', finalReceipt)
@@ -1215,6 +1250,10 @@ export default function VoiceAITest({
     }
   }
   const issues = engines?.[engine].issues || []
+  const liveReady =
+    session?.engine === 'sarvam'
+      ? recording
+      : Boolean(clientConnected && agent && microphone.startsWith('Allowed'))
   const avatarState: AvatarState = error
     ? 'error'
     : session && muted
@@ -1225,7 +1264,7 @@ export default function VoiceAITest({
           ? 'speaking'
           : busy
             ? 'thinking'
-            : session
+            : session && liveReady
               ? 'listening'
               : 'idle'
   const localUid = session?.uid || lastLocalUid.current
@@ -1324,7 +1363,7 @@ export default function VoiceAITest({
               items={dictating ? dictationPanels.users : shopkeeperTranscripts}
               inputMode={dictating ? 'dictation' : 'live'}
               localUid={localUid}
-              listening={!dictating && Boolean(session && !muted)}
+              listening={!dictating && liveReady && !muted}
               paused={!dictating && muted}
               compact
             />
@@ -1341,7 +1380,9 @@ export default function VoiceAITest({
               simple
             />
           </section>
-          {!dictating && draft && (draft.resource !== 'bills' || draft.operation === 'update') ? (
+          {displayedDraft &&
+          (displayedDraft.resource !== 'bills' ||
+            ['update', 'cancel_bill'].includes(displayedDraft.operation || '')) ? (
             <aside className="voice-bill-panel" aria-label="Review shop changes">
               <div className="mb-4 flex items-center justify-between gap-3">
                 <h2 className="font-bold">
@@ -1353,23 +1394,25 @@ export default function VoiceAITest({
                       payments: 'भुगतान दर्ज करें',
                       'inventory-movements': 'स्टॉक में बदलाव',
                       bills: 'बिल की जानकारी बदलें',
-                    }[draft.resource]
+                    }[displayedDraft.resource]
                   }
                 </h2>
                 <button
                   type="button"
                   className="min-h-10 px-2 text-xs text-red-600"
-                  onClick={() => void cancelDraftTask()}
+                  onClick={() => void (dictating ? cancelDictation() : cancelDraftTask())}
                 >
                   ड्राफ्ट रद्द करें
                 </button>
               </div>
-              <p className="mb-4 text-xs text-slate-600">{draft.summary}</p>
+              <p className="mb-4 text-xs text-slate-600">{displayedDraft.summary}</p>
               <DraftReview
-                draft={draft}
-                test={mode === 'test'}
-                disabled={!session}
-                onConfirm={(edits) => confirm('हाँ', edits, draft)}
+                draft={displayedDraft}
+                test={!dictating && mode === 'test'}
+                disabled={dictating ? !dictationId || dictationBusy : !session}
+                onConfirm={(edits) =>
+                  dictating ? saveDictation(edits) : confirm('हाँ', edits, displayedDraft)
+                }
               />
             </aside>
           ) : (
@@ -1407,7 +1450,7 @@ export default function VoiceAITest({
                   className="block text-sm font-semibold text-slate-700"
                   htmlFor="dictation-command"
                 >
-                  Billing command
+                  Shop command
                 </label>
                 <p id="dictation-help" className="text-xs leading-relaxed text-slate-500">
                   Focus this field, then use the official Wispr Flow keyboard, bubble or desktop
@@ -1559,6 +1602,9 @@ export default function VoiceAITest({
             )}
           </section>
         </div>
+        {deliveryBillId && (
+          <InvoiceDeliveryReview billId={deliveryBillId} onClose={() => setDeliveryBillId(null)} />
+        )}
         {manualBill && (
           <Modal title="बिल बनाना" close={() => setManualBill(false)}>
             <BillEditor

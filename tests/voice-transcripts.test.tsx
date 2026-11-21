@@ -199,6 +199,8 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
     defaultExport: {
       setLogLevel() {},
       disableLogUpload() {},
+      on() {},
+      off() {},
       createClient: () => client,
       createMicrophoneAudioTrack: async () => ({
         stop() {

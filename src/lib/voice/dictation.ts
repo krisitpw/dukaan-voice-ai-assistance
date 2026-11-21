@@ -4,9 +4,9 @@ import { z } from 'zod'
 import { ApiError } from '../api-error'
 import { getStore, type MySQLStore } from '../mysql/store'
 import { requireFeature } from '../subscriptions'
-import { understandIntent } from '../command-understanding'
-import { commandSchema, runCommand } from './commands'
-import { intentCommand, parseTextCommand } from './text-command'
+import { understandShopCommand } from '../command-understanding'
+import { commandSchema } from './commands'
+import { executeBusinessCommand } from './assistant'
 import {
   loadConversationSession,
   readConversation,
@@ -21,6 +21,7 @@ import { calculateBillAmounts } from '../bill-calculations'
 export const dictationTurnSchema = z
   .object({
     sessionId: z.uuid().optional(),
+    mode: z.enum(['shop', 'test']).default('shop'),
     requestId: z.uuid(),
     turnId: z.uuid(),
     text: z.string().trim().min(1).max(2000),
@@ -32,19 +33,29 @@ export async function understandDictation(user: VoiceUser, text: string, context
   const numericText = text
     .normalize('NFKC')
     .replace(/[०-९]/g, (digit) => String('०१२३४५६७८९'.indexOf(digit)))
-  if (/\d[.,]\s*[.,]|\d\.\d*\.|\d,\s*\d|[+-]\s*\d|(?:^|[^\d])\.\d/.test(numericText))
+    .replace(/((?:phone|mobile|फोन|मोबाइल)\s+)\+[1-9]\d{7,14}\b/gi, '$1PHONE')
+  if (/\d[.,]\s*[.,]|\d\.\d*\.|\d,\s*\d|(?:^|\s)[+-]\s*\d|(?:^|[^\d])\.\d/.test(numericText))
     throw new ApiError(
       422,
       'AMBIGUOUS_NUMBER',
       'Use unambiguous decimal numbers, for example 1.25 kg. Your draft was preserved.',
     )
-  const local = parseTextCommand(text, context)
-  if (local) return local
-  const result = await understandIntent(
-    user,
-    context.draft?.resource === 'bills' ? `Continue the current bill: ${text}` : text,
-  )
-  return intentCommand(result.intent)
+  return understandShopCommand(user, text, context)
+}
+
+function checkReplay(context: Conversation, turnId: string) {
+  if (context.processedTurnIds?.includes(turnId) && !context.processed?.[turnId])
+    throw new ApiError(
+      409,
+      'REPLAY_EXPIRED',
+      'This command was already processed. Review the current draft before issuing a new command.',
+    )
+  if ((context.processedTurnIds?.length || 0) >= 500 && !context.processed?.[turnId])
+    throw new ApiError(
+      409,
+      'CONTEXT_LIMIT',
+      'This command context reached its turn limit. Save or cancel the current draft before starting a fresh context.',
+    )
 }
 
 export async function dictationTurn(
@@ -76,7 +87,7 @@ export async function dictationTurn(
           user.id,
           body.requestId,
           'browser',
-          'shop',
+          body.mode,
           'dictation',
           JSON.stringify({ inputMode: 'dictation' }),
           '',
@@ -92,42 +103,21 @@ export async function dictationTurn(
   const row = await store.withShopLock(shopOf(user), (locked) =>
     loadConversationSession(user, id, locked),
   )
-  if (row.config.inputMode !== 'dictation' || row.status !== 'dictation' || row.mode !== 'shop')
+  if (row.config.inputMode !== 'dictation' || row.status !== 'dictation' || row.mode !== body.mode)
     throw new ApiError(
       409,
       'INPUT_MODE_MISMATCH',
       'Use a separate dictation context; live voice sessions cannot process dictation turns.',
     )
   const snapshot = readConversation(row)
+  checkReplay(snapshot, body.turnId)
   if (snapshot.processed?.[body.turnId]) return snapshot.processed[body.turnId]
   const command = commandSchema.parse(await understand(user, body.text, snapshot))
-  if (
-    ![
-      'chat',
-      'open_create_bill',
-      'open_billing_module',
-      'draft_bill',
-      'add_bill_items',
-      'remove_bill_item',
-      'update_bill_item',
-      'set_bill_customer',
-      'apply_bill_discount',
-      'remove_bill_discount',
-      'get_bill_total',
-      'clear_bill',
-      'cancel_draft',
-      'request_save',
-    ].includes(command.action)
-  )
-    throw new ApiError(
-      422,
-      'BILLING_COMMAND_REQUIRED',
-      'This input accepts billing commands. Use the other shop modules for this action.',
-    )
   return withConversation(
     user,
     id,
     async (locked, current, context) => {
+      checkReplay(context, body.turnId)
       if (context.processed?.[body.turnId]) return context.processed[body.turnId]
       if (
         context.revision !== snapshot.revision ||
@@ -138,7 +128,7 @@ export async function dictationTurn(
           'DRAFT_CHANGED',
           'The draft changed. Review it before resubmitting.',
         )
-      const result = await runCommand(user, command, context, locked)
+      const result = await executeBusinessCommand(user, command, context, locked)
       context.turnVersion = (context.turnVersion || 0) + 1
       context.history.push(
         { role: 'user', content: body.text },
@@ -163,6 +153,12 @@ export async function dictationTurn(
         // "Save bill" requests review. Only the existing confirmation endpoint can write.
         confirmationRequested: command.action === 'request_save' || result.confirmationRequested,
       }
+      context.processedTurnIds = [
+        ...new Set([
+          ...(context.processedTurnIds || Object.keys(context.processed || {})),
+          body.turnId,
+        ]),
+      ]
       context.processed = {
         ...Object.fromEntries(Object.entries(context.processed || {}).slice(-4)),
         [body.turnId]: reply,

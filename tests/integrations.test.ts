@@ -1,5 +1,7 @@
 import { config } from 'dotenv'
 config({ path: '.env.local', quiet: true })
+import { assertTestDatabase } from './assert-test-database'
+assertTestDatabase()
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'

@@ -1,7 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
 import type { Draft } from '@/lib/voice/repository'
-import { Field, input, button, useAll, ErrorBox } from '../shop/client'
+import { Field, input, button, useChoices, ErrorBox } from '../shop/client'
 import { money, indiaDay } from '@/lib/shop-utils'
 export default function DraftReview({
   draft,
@@ -26,8 +26,19 @@ export default function DraftReview({
       setFormRevision(draft.revision)
     }
   }, [draft.revision, dirty])
-  const customers = useAll('customers'),
-    products = useAll('products')
+  const [choiceSearch, setChoiceSearch] = useState('')
+  const customers = useChoices(
+      'customers',
+      choiceSearch,
+      [String(data.customer || '')],
+      draft.resource === 'payments',
+    ),
+    products = useChoices(
+      'products',
+      choiceSearch,
+      [String(data.product || '')],
+      draft.resource === 'inventory-movements',
+    )
   const change = (key: string, value: unknown) => {
     setDirty(true)
     setData((current) => ({ ...current, [key]: value }))
@@ -85,8 +96,11 @@ export default function DraftReview({
                 ]
               : draft.resource === 'customers'
                 ? ['name', 'phone', 'address', 'notes', 'openingBalance']
-                : draft.resource === 'bills' && draft.operation === 'update'
-                  ? ['customerName', 'notes']
+                : draft.resource === 'bills' &&
+                    ['update', 'cancel_bill'].includes(draft.operation || '')
+                  ? draft.operation === 'cancel_bill'
+                    ? ['notes']
+                    : ['customerName', 'notes']
                   : draft.resource === 'bills'
                     ? [
                         'items',
@@ -140,11 +154,20 @@ export default function DraftReview({
           </button>
         </div>
       )}
-      {draft.resource === 'bills' && draft.operation === 'update' && (
+      {draft.resource === 'bills' && ['update', 'cancel_bill'].includes(draft.operation || '') && (
         <>
           {field('customerName', 'ग्राहक का नाम')}
           {field('notes', 'नोट')}
         </>
+      )}
+      {['payments', 'inventory-movements'].includes(draft.resource) && (
+        <Field label="Search records">
+          <input
+            className={input}
+            value={choiceSearch}
+            onChange={(e) => setChoiceSearch(e.target.value)}
+          />
+        </Field>
       )}
       {draft.resource === 'products' && (
         <>

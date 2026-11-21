@@ -18,6 +18,7 @@ const makePublicPreviewOrigin = (() => {
 })()
 
 const nextConfig: NextConfig = {
+  distDir: process.env.DUKAAN_TEST_ISOLATION === '1' ? '.next-test' : '.next',
   webpack: (webpackConfig) => {
     webpackConfig.resolve.extensionAlias = {
       '.cjs': ['.cts', '.cjs'],
@@ -37,6 +38,8 @@ const nextConfig: NextConfig = {
   // Standalone delivery must pass TypeScript validation.
   typescript: {
     ignoreBuildErrors: false,
+    tsconfigPath:
+      process.env.DUKAAN_TEST_ISOLATION === '1' ? 'tsconfig.disposable.json' : 'tsconfig.json',
   },
   // `next dev` serves the Make preview at a per-sandbox cross-origin host. Next
   // blocks its dev resources (`/_next/*`, HMR WebSocket, internal endpoints)
@@ -59,7 +62,8 @@ const nextConfig: NextConfig = {
     },
   },
   env: {
-    NEXT_PUBLIC_SITE_URL: process.env.FIGMA_PUBLIC_URL || 'http://localhost:3000',
+    NEXT_PUBLIC_SITE_URL:
+      process.env.FIGMA_PUBLIC_URL || process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000',
     // NOTE: Do not add FIGMA_OAUTH_CLIENT_SECRET, FIGMA_CONTENT_API_ACCESS_KEY,
     // or any other credential here. Values placed in `env` are inlined into
     // the JavaScript bundle by Next.js at build time and become readable by

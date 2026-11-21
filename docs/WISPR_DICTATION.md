@@ -11,7 +11,7 @@
 
 ## How to use
 
-Open the signed-in shop's Voice screen and select **Voice Dictation**. If a live conversation is connected, close it before switching. Focus **Billing command**, use the official Wispr Flow keyboard, bubble or desktop shortcut, then press **Process command**. Manual typing and pasted text use the same field. The field shows the actual inserted text and the existing transcript panel shows submitted text. Clear empties the input only; it does not cancel the draft.
+Open the signed-in shop's Voice screen and select **Voice Dictation**. If a live conversation is connected, close it before switching. Focus **Shop command**, use the official Wispr Flow keyboard, bubble or desktop shortcut, then press **Process command**. Manual typing and pasted text use the same field. The field shows the actual inserted text and the existing transcript panel shows submitted text. Clear empties the input only; it does not cancel the draft.
 
 The application does not access Wispr audio, shortcuts, authentication, recording state or transcription APIs. It cannot tell whether text came from Wispr, another keyboard, paste or manual typing. There are no Wispr recording controls or recording indicators.
 
@@ -28,9 +28,9 @@ Submitting `bill save karo` requests review; it never saves. Press the existing 
 
 ## Independent paths
 
-Live voice remains Agora RTC → ARES STT → Agora-managed LLM → validated shop commands → Murf Hindi TTS. Existing Sarvam diagnostic support and voice-session recovery remain present. No new speech provider, SDK, browser recorder or audio transport was introduced.
+Live voice remains Agora RTC → ARES STT → Agora-managed LLM → validated shop commands → Murf Hindi TTS. Standalone Sarvam Saaras/Sarvam LLM/Bulbul and voice-session recovery remain independent. No new speech provider, SDK, browser recorder or audio transport was introduced.
 
-Dictation uses `/app-api/dictation/turn` → shared local command parser or the existing configured intent-understanding service → `runCommand` → encrypted draft → existing bill panel/editor → existing confirmation endpoint. It requires no active RTC session, microphone permission, speech credentials, agent or voice-minute reservation. Regional text can use the existing configured model's interpretation capability; it is not a new universal regional-language guarantee.
+Dictation uses `/app-api/dictation/turn` → `understandShopCommand` local parser or configured command-understanding model → `runCommand` → encrypted draft → existing bill panel/editor → existing confirmation endpoint. It requires no active RTC session, microphone permission, speech credentials, agent or voice-minute reservation. Regional text can use the existing configured model's interpretation capability; it is not a new universal regional-language guarantee.
 
 Text-only contexts use the existing conversation storage with `config.inputMode = dictation`, `status = dictation`, empty channel/participant fields and no voice engine/settings or remote agent. They expire after two hours and are scoped to both shop and authenticated user. Their status excludes them from active voice-session discovery. Live-session loading explicitly rejects them. This reuses the current repository's MySQL business architecture; there are no new tables, migrations, Payload schema changes or content seeds.
 
@@ -100,3 +100,7 @@ Verification for this repair: 15 command/dictation/confirmation tests and 6 quan
 The dictation form inherited `.voice-control-dock`, whose mobile CSS fixes the microphone controls above the bottom navigation. The taller text form therefore covered bill lines and totals. Dictation now uses a normal grid row beneath the bill, so the bill and form scroll in document order. Live AI Voice retains its existing fixed microphone dock. This focused JSX class change uses the existing Tailwind/grid patterns and the installed Next.js Client Components guide noted above; no backend or billing behavior changed.
 
 The existing 12 UI-render tests pass. Browser geometry remains unverified because browser inventory reports that the access host is unavailable; production delivery stays pending.
+
+## Command-center expansion
+
+Dictation now uses the shared validated command service for customer/product drafts, stock, expenses, payments, supported queries/navigation and bill cancellation, with the existing DraftReview for non-bill drafts. Invoice WhatsApp requests open a separate reviewed persisted-invoice delivery; they never send immediately. See [the reliability report](VOICE_COMMAND_CENTER_RELIABILITY.md) for current test counts, migration status and remaining physical-device/provider gates. Earlier verification sections above describe earlier repairs, not the current acceptance total.

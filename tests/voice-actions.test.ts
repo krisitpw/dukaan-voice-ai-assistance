@@ -132,7 +132,9 @@ class MemoryStore {
       if (key === 'or') return condition.some((part: Row) => this.matches(row, part))
       return Object.entries(condition as Row).every(([op, value]) =>
         op === 'equals'
-          ? row[key] === value
+          ? typeof row[key] === 'string' && typeof value === 'string'
+            ? row[key].normalize('NFKC').toLowerCase() === value.normalize('NFKC').toLowerCase()
+            : row[key] === value
           : op === 'not_equals'
             ? row[key] !== value
             : op === 'greater_than_equal'
@@ -468,43 +470,27 @@ test('unpaid invoice replacement is atomic and paid/ledger edits retain existing
   const result = await f.command({ action: 'edit_record', resource: 'payments', query: 'payment' })
   assert.match(result.response, /पुरानी भुगतान/)
 })
-test('analytics use scoped records and navigation preserves an unsaved draft', async () => {
-  const f = fixture(),
-    now = new Date().toISOString()
-  f.memory.records.bills.push(
-    {
-      id: 'b1',
-      shop: 'shop-one',
-      total: 140,
-      balanceDue: 20,
-      paymentStatus: 'partial',
-      createdAt: now,
-      items: [
-        { name: 'Sugar', quantity: 2, unit: 'kg', unitPrice: 50 },
-        { name: 'Flour', quantity: 1, unit: 'kg', unitPrice: 40 },
-      ],
-    },
-    { id: 'b2', shop: 'shop-one', total: 900, paymentStatus: 'cancelled', createdAt: now },
-    { id: 'foreign', shop: 'other-shop', total: 99999, paymentStatus: 'paid', createdAt: now },
-  )
-  f.memory.records.expenses.push({ id: 'e1', shop: 'shop-one', amount: 40, expenseDate: now })
-  f.memory.records.products.push({
-    id: 'p1',
-    shop: 'shop-one',
-    name: 'Sugar',
-    stock: 2,
-    lowStockAt: 5,
-    active: true,
-    unit: 'kg',
-  })
-  f.memory.records.payments.push({
-    id: 'pay1',
-    shop: 'shop-one',
-    bill: 'b1',
-    amount: 20,
-    direction: 'received',
-    paidAt: now,
-  })
+test('analytics dispatches to the scoped database aggregate and preserves an unsaved draft', async () => {
+  const f = fixture()
+  f.store.businessInsights = async (actor, from, to) => {
+    assert.equal(actor.shop, user.shop)
+    assert(from < to)
+    return {
+      range: { from, to },
+      sales: 140,
+      expenses: 40,
+      collections: 120,
+      dues: 20,
+      billCount: 1,
+      averageBill: 140,
+      grossProfit: 100,
+      salesLessExpenses: 100,
+      daily: [],
+      lowStock: [{ name: 'Sugar', stock: 2, unit: 'kg' }],
+      lowStockCount: 1,
+      topProducts: [],
+    }
+  }
   await f.command({ action: 'draft_expense', query: 'Delivery', amount: 50 })
   const revision = f.context.draft!.revision
   const report = await f.command({ action: 'insights' })
@@ -855,4 +841,164 @@ test('queued voice edits finish before save and a rejected turn does not strand 
     revision++
   })
   assert.equal(revision, 2)
+})
+
+test('dictation supports customer/product/expense/stock actions and test contexts still cannot save', async () => {
+  const f = fixture(),
+    requestId = randomUUID()
+  const send = (text: string, mode: 'shop' | 'test' = 'shop') =>
+    dictationTurn(
+      user,
+      {
+        requestId,
+        sessionId: f.memory.row.config.inputMode === 'dictation' ? f.memory.row.id : undefined,
+        turnId: randomUUID(),
+        text,
+        mode,
+      },
+      f.store,
+    ) as Promise<any>
+  const customer = await send('add customer Sita phone +919000000004')
+  assert.equal(customer.draft.resource, 'customers')
+  const saved = await confirmDraft(
+    user,
+    customer.sessionId,
+    customer.draft.revision,
+    'हाँ',
+    undefined,
+    f.store,
+  )
+  assert.equal(saved.resource, 'customers')
+  const product = await send('add product Salt sku SALT unit kg price 20 stock 4')
+  assert.equal(product.draft.resource, 'products')
+  await confirmDraft(user, product.sessionId, product.draft.revision, 'हाँ', undefined, f.store)
+  const stock = await send('remove stock 1 kg salt')
+  assert.equal(stock.draft.resource, 'inventory-movements')
+  await confirmDraft(user, stock.sessionId, stock.draft.revision, 'हाँ', undefined, f.store)
+  assert.equal((await send('200 rupees delivery ka kharcha')).draft.resource, 'expenses')
+  f.memory.row.mode = 'test'
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, 1, 'हाँ', undefined, f.store),
+    /tests cannot modify/,
+  )
+})
+
+test('creating a missing customer preserves the bill and restores it after confirmation', async () => {
+  const f = fixture()
+  await f.command({ action: 'draft_bill', customerName: 'New customer' })
+  await f.command({
+    action: 'draft_customer',
+    fields: { name: 'New customer', phone: '+919000000005' },
+  })
+  assert.equal(f.context.suspendedBill?.resource, 'bills')
+  assert.equal(f.context.draft?.resource, 'customers')
+  await f.save('save customer')
+  const current = await import('../src/lib/voice/repository').then((m) =>
+    m.readConversation(f.memory.row),
+  )
+  assert.equal(current.draft?.resource, 'bills')
+  assert.equal(current.draft?.data.customerName, 'New customer')
+  assert(current.draft?.data.customer)
+})
+
+test('custom items need explicit approval and cannot bypass review', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'add_custom_item',
+    items: [{ name: 'Custom service', quantity: 1, unitPrice: 25, unit: 'piece' }],
+  })
+  assert.equal(f.context.draft, undefined)
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Custom service', quantity: 1, unitPrice: 25, unit: 'piece' }],
+  })
+  assert.equal(
+    (f.context.draft as import('../src/lib/voice/repository').Draft | undefined)?.resource,
+    'bills',
+  )
+  assert.equal(f.memory.records.bills.length, 0)
+  await f.save('save bill')
+  assert.equal(f.memory.records.bills.length, 1)
+})
+
+test('confirmation edits do not inject defaults over reviewed product fields', async () => {
+  const { applyDraftEdits } = await import('../src/lib/voice/draft-edits')
+  const draft = {
+    resource: 'products' as const,
+    data: {
+      name: 'Sugar',
+      sku: 'SUG',
+      unit: 'kg',
+      salePrice: 50,
+      stock: 20,
+      lowStockAt: 9,
+      active: false,
+    },
+    revision: 1,
+    missing: [],
+    summary: '',
+  }
+  assert.deepEqual(applyDraftEdits(draft, {}), draft.data)
+  const edited = applyDraftEdits(draft, { name: 'Brown Sugar' })
+  assert.equal(edited.unit, 'kg')
+  assert.equal(edited.stock, 20)
+})
+
+test('expired dictation reply cache cannot replay a previously applied command', async () => {
+  const f = fixture()
+  const requestId = randomUUID(),
+    turnId = randomUUID()
+  const first = (await dictationTurn(
+    user,
+    { requestId, turnId, text: 'add product Sugar sku SUG unit kg price 50 stock 20' },
+    f.store,
+  )) as any
+  for (let i = 0; i < 6; i++)
+    await dictationTurn(
+      user,
+      { requestId, sessionId: first.sessionId, turnId: randomUUID(), text: 'calculate total' },
+      f.store,
+      async () => commandSchema.parse({ action: 'get_bill_total' }),
+    )
+  await assert.rejects(
+    dictationTurn(
+      user,
+      {
+        requestId,
+        sessionId: first.sessionId,
+        turnId,
+        text: 'add product Sugar sku SUG unit kg price 50 stock 20',
+      },
+      f.store,
+    ),
+    /already processed/,
+  )
+})
+
+test('expense follow-up preserves the reviewed payment method and category', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'draft_expense',
+    query: 'Freight',
+    amount: 80,
+    fields: { category: 'delivery', paymentMethod: 'upi' },
+  })
+  await f.command({ action: 'draft_expense', amount: 90 })
+  assert.equal(f.context.draft?.data.category, 'delivery')
+  assert.equal(f.context.draft?.data.paymentMethod, 'upi')
+})
+
+test('test-only command contexts cannot open real invoice delivery', async () => {
+  const { executeBusinessCommand } = await import('../src/lib/voice/assistant')
+  const f = fixture()
+  await assert.rejects(
+    executeBusinessCommand(
+      user,
+      { action: 'send_bill_whatsapp', query: 'DKN-000001' },
+      { ...f.context, mode: 'test' },
+      f.store,
+    ),
+    /tests cannot start invoice delivery/,
+  )
 })

@@ -54,3 +54,5 @@ secrets.*.json
 backups/
 uploads/
 coverage/
+
+/.next-test/
