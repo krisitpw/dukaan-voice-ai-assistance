@@ -10,7 +10,7 @@ import {
   type AIProvider,
   type Capability,
 } from '@/lib/provider-catalog'
-import { defaultMurfSettings, murfWebSocketEndpoints } from '@/lib/murf-contract'
+import { matchingMurfVoice, defaultMurfSettings, murfWebSocketEndpoints } from '@/lib/murf-contract'
 
 const input =
   'mt-2 w-full rounded-xl border border-zinc-200 bg-white px-3.5 py-3 text-sm font-normal text-zinc-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100'
@@ -122,8 +122,11 @@ export default function ProviderEditor({
       const result = await response.json()
       if (!response.ok) throw new Error(result.error?.message || 'Could not load Murf voices.')
       setMurfVoices(result.voices)
-      const current = result.voices.find((voice: MurfVoiceOption) => voice.voiceId === murf.voiceId)
-      if (!current?.locales.includes(murf.locale)) setMurf((old) => ({ ...old, locale: 'hi-IN' }))
+      const current = matchingMurfVoice(result.voices as MurfVoiceOption[], murf.voiceId)
+      if (current && !current.locales.includes(murf.locale))
+        setError(
+          'The saved locale is not supported by this voice. Choose a supported locale before saving.',
+        )
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Could not load Murf voices.')
     } finally {
@@ -258,75 +261,147 @@ export default function ProviderEditor({
       {provider === 'murf' && capability === 'tts' ? (
         <label className="block text-xs font-bold text-zinc-600">
           Murf Falcon model
-          <select className={input} aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)}>
-            <option value="FALCON">FALCON (Falcon 2.1 streaming)</option>
-          </select>
-        </label>
-      ) : definition.defaults[capability] !== undefined && (
-        <label className="block text-xs font-bold text-zinc-600">
-          Model
-          <input
+          <select
             className={input}
             aria-label="Model"
             value={model}
-            maxLength={120}
-            required
-            disabled={busy}
             onChange={(event) => setModel(event.target.value)}
-            placeholder={definition.defaults[capability]}
-            aria-invalid={Boolean(issue)}
-          />
-          <span className="mt-2 block text-xs font-normal text-zinc-500">
-            Use a model supported by your {definition.label} account.
-          </span>
+          >
+            <option value="FALCON">FALCON (Falcon 2.1 streaming)</option>
+          </select>
         </label>
+      ) : (
+        definition.defaults[capability] !== undefined && (
+          <label className="block text-xs font-bold text-zinc-600">
+            Model
+            <input
+              className={input}
+              aria-label="Model"
+              value={model}
+              maxLength={120}
+              required
+              disabled={busy}
+              onChange={(event) => setModel(event.target.value)}
+              placeholder={definition.defaults[capability]}
+              aria-invalid={Boolean(issue)}
+            />
+            <span className="mt-2 block text-xs font-normal text-zinc-500">
+              Use a model supported by your {definition.label} account.
+            </span>
+          </label>
+        )
       )}
       {provider === 'murf' && capability === 'tts' && (
-        <fieldset className="grid gap-4 rounded-2xl border border-emerald-100 bg-emerald-50/40 p-4 sm:grid-cols-2" disabled={busy}>
+        <fieldset
+          className="grid gap-4 rounded-2xl border border-emerald-100 bg-emerald-50/40 p-4 sm:grid-cols-2"
+          disabled={busy}
+        >
           <legend className="px-2 text-sm font-bold text-zinc-800">Murf Hindi voice</legend>
           <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs leading-5 text-zinc-600">Agora streams speech from Murf Falcon 2.1. Namrita is the initial voice; load the current catalogue to confirm Hindi locale support.</p>
-            <button type="button" className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold" disabled={voiceLoading} onClick={() => void loadHindiVoices()}>
+            <p className="text-xs leading-5 text-zinc-600">
+              Agora streams speech from Murf Falcon 2.1. Namrita is the initial voice; load the
+              current catalogue to confirm Hindi locale support.
+            </p>
+            <button
+              type="button"
+              className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold"
+              disabled={voiceLoading}
+              onClick={() => void loadHindiVoices()}
+            >
               {voiceLoading ? 'Loading Hindi voices…' : 'Load supported Hindi voices'}
             </button>
           </div>
           <label className="block text-xs font-bold text-zinc-600">
             Voice ID
-            <select className={input} value={murf.voiceId} onChange={(event) => setMurf({ ...murf, voiceId: event.target.value })}>
-              {murfVoices.length ? murfVoices.map((voice) => <option key={voice.voiceId} value={voice.voiceId}>{voice.displayName} · {voice.voiceId}</option>) : <option value={murf.voiceId}>{murf.voiceId} · load catalogue to verify</option>}
+            <select
+              className={input}
+              value={murf.voiceId}
+              onChange={(event) => setMurf({ ...murf, voiceId: event.target.value })}
+            >
+              {murfVoices.length > 0 &&
+                !murfVoices.some((voice) => voice.voiceId === murf.voiceId) && (
+                  <option value={murf.voiceId}>{murf.voiceId} · saved voice</option>
+                )}
+              {murfVoices.length ? (
+                murfVoices.map((voice) => (
+                  <option key={voice.voiceId} value={voice.voiceId}>
+                    {voice.displayName} · {voice.voiceId}
+                  </option>
+                ))
+              ) : (
+                <option value={murf.voiceId}>{murf.voiceId} · load catalogue to verify</option>
+              )}
             </select>
           </label>
           <label className="block text-xs font-bold text-zinc-600">
             Locale
-            <select className={input} value={murf.locale} onChange={(event) => setMurf({ ...murf, locale: event.target.value })}>
-              {(murfVoices.find((voice) => voice.voiceId === murf.voiceId)?.locales.length
-                ? murfVoices.find((voice) => voice.voiceId === murf.voiceId)!.locales
+            <select
+              className={input}
+              value={murf.locale}
+              onChange={(event) => setMurf({ ...murf, locale: event.target.value })}
+            >
+              {(matchingMurfVoice(murfVoices, murf.voiceId)?.locales.length
+                ? matchingMurfVoice(murfVoices, murf.voiceId)!.locales
                 : ['hi-IN']
-              ).map((locale) => <option key={locale}>{locale}</option>)}
+              ).map((locale) => (
+                <option key={locale}>{locale}</option>
+              ))}
             </select>
           </label>
           <label className="block text-xs font-bold text-zinc-600">
             Murf WebSocket endpoint
-            <select className={input} value={murf.baseUrl} onChange={(event) => setMurf({ ...murf, baseUrl: event.target.value })}>
-              {murfWebSocketEndpoints.map((endpoint) => <option key={endpoint} value={endpoint}>{endpoint}</option>)}
+            <select
+              className={input}
+              value={murf.baseUrl}
+              onChange={(event) => setMurf({ ...murf, baseUrl: event.target.value })}
+            >
+              {murfWebSocketEndpoints.map((endpoint) => (
+                <option key={endpoint} value={endpoint}>
+                  {endpoint}
+                </option>
+              ))}
             </select>
           </label>
-          {([['Speech rate', 'rate'], ['Pitch', 'pitch']] as const).map(([label, key]) => (
+          {(
+            [
+              ['Speech rate', 'rate'],
+              ['Pitch', 'pitch'],
+            ] as const
+          ).map(([label, key]) => (
             <label className="block text-xs font-bold text-zinc-600" key={key}>
               {label} ({murf[key]})
-              <input className={input} type="range" min="-50" max="50" step="1" value={murf[key]} onChange={(event) => setMurf({ ...murf, [key]: Number(event.target.value) })} />
+              <input
+                className={input}
+                type="range"
+                min="-50"
+                max="50"
+                step="1"
+                value={murf[key]}
+                onChange={(event) => setMurf({ ...murf, [key]: Number(event.target.value) })}
+              />
             </label>
           ))}
           <label className="block text-xs font-bold text-zinc-600">
             Sample rate
-            <select className={input} value={murf.sampleRate} onChange={(event) => setMurf({ ...murf, sampleRate: Number(event.target.value) })}>
-              {[8000, 16000, 24000, 44100, 48000].map((rate) => <option key={rate} value={rate}>{rate} Hz</option>)}
+            <select
+              className={input}
+              value={murf.sampleRate}
+              onChange={(event) => setMurf({ ...murf, sampleRate: Number(event.target.value) })}
+            >
+              {[8000, 16000, 24000, 44100, 48000].map((rate) => (
+                <option key={rate} value={rate}>
+                  {rate} Hz
+                </option>
+              ))}
             </select>
           </label>
           {integration?.provider === 'murf' && integration.capability === 'tts' && (
             <div className="sm:col-span-2 space-y-3 rounded-xl bg-white p-3">
               <p className="text-xs text-zinc-600">
-                Status: <b>{integration.lastStatus || 'untested'}</b> · Last tested: {integration.lastTestedAt ? new Date(integration.lastTestedAt).toLocaleString('en-IN') : 'Not yet'}
+                Status: <b>{integration.lastStatus || 'untested'}</b> · Last tested:{' '}
+                {integration.lastTestedAt
+                  ? new Date(integration.lastTestedAt).toLocaleString('en-IN')
+                  : 'Not yet'}
               </p>
               <div className="flex flex-wrap gap-2">
                 {[
@@ -334,7 +409,13 @@ export default function ProviderEditor({
                   'रमेश के लिए बिल बना रहा हूँ। दो किलो चीनी पचास रुपये प्रति किलो के हिसाब से कुल सौ रुपये हुए। क्या मैं बिल सेव कर दूँ?',
                   'हो गया! रमेश का बिल सफलतापूर्वक बन गया है। कुल राशि एक सौ रुपये है।',
                 ].map((_, sample) => (
-                  <button key={sample} type="button" className="rounded-xl border border-zinc-200 px-3 py-2 text-xs font-semibold" disabled={busy || previewing !== null} onClick={() => void previewHindiVoice(sample)}>
+                  <button
+                    key={sample}
+                    type="button"
+                    className="rounded-xl border border-zinc-200 px-3 py-2 text-xs font-semibold"
+                    disabled={busy || previewing !== null}
+                    onClick={() => void previewHindiVoice(sample)}
+                  >
                     {previewing === sample ? 'Generating…' : `Preview Hindi voice ${sample + 1}`}
                   </button>
                 ))}

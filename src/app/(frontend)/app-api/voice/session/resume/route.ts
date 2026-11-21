@@ -10,10 +10,16 @@ export async function POST(request: Request) {
     const user = await requireAppUser()
     enforceRateLimit(`voice-resume:${user.id}`, 8)
     const body = z
-      .object({ sessionId: z.uuid(), mode: z.enum(['shop', 'test']) })
+      .object({
+        sessionId: z.uuid(),
+        mode: z.enum(['shop', 'test']),
+        engine: z.enum(['agora', 'sarvam']).optional(),
+      })
       .strict()
       .parse(await readJson(request))
-    return privateJSON(await resumeVoiceSession(user, body.sessionId, body.mode))
+    return privateJSON(
+      await resumeVoiceSession(user, body.sessionId, body.mode, undefined, body.engine),
+    )
   } catch (error) {
     return errorResponse(error)
   }

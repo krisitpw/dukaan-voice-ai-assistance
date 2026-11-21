@@ -45,3 +45,23 @@ export function quantityInUnit(
     ? ''
     : Math.round(((value * units[from].factor) / units[to].factor) * 10000) / 10000
 }
+
+export type VoicePeriod = Period | 'Yesterday' | 'ThisWeek' | 'ThisMonth'
+/** Calendar voice periods are explicit; the existing rolling UI ranges stay unchanged. */
+export function voicePeriodRange(period: VoicePeriod, now = new Date()) {
+  if (period === 'Day' || period === 'Week' || period === 'Month') return periodRange(period, now)
+  const offset = 330 * 60000,
+    local = new Date(now.getTime() + offset)
+  const midnight =
+    Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - offset
+  const start =
+    period === 'Yesterday'
+      ? midnight - 86400000
+      : period === 'ThisWeek'
+        ? midnight - ((local.getUTCDay() + 6) % 7) * 86400000
+        : Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), 1) - offset
+  return {
+    from: new Date(start).toISOString(),
+    to: period === 'Yesterday' ? new Date(midnight - 1).toISOString() : now.toISOString(),
+  }
+}

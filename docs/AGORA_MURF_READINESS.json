@@ -1,0 +1,25 @@
+{
+  "agoraCredentialsConfigured": true,
+  "murfCredentialsConfigured": true,
+  "agoraSecretSetExists": true,
+  "savedVoice": "Namrita",
+  "locale": "hi-IN",
+  "savedVoiceLocaleSupported": true,
+  "toolCallbackMode": "local",
+  "realAgoraSessionStarted": false,
+  "browserAvailable": false,
+  "diagnosticSpeech": [
+    {
+      "voiceId": "Namrita",
+      "contentType": "audio/mpeg",
+      "firstChunkBytes": 5325
+    },
+    {
+      "voiceId": "hi-IN-namrita",
+      "contentType": "audio/mpeg",
+      "firstChunkBytes": 1340
+    }
+  ],
+  "applicationCredentialsChanged": false,
+  "applicationDataChanged": false
+}

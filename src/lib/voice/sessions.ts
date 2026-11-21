@@ -355,8 +355,15 @@ export async function resumeVoiceSession(
   id: string,
   mode: 'shop' | 'test',
   store?: MySQLStore,
+  expectedEngine?: 'agora' | 'sarvam',
 ) {
   const row = await loadSession(user, id, store)
+  if (expectedEngine && row.config.engine !== expectedEngine)
+    throw new ApiError(
+      409,
+      'SESSION_ENGINE_MISMATCH',
+      'The previous conversation uses a different voice engine. Close it explicitly or reconnect from its separate testing screen; no engine was switched.',
+    )
   if (!['active', 'RUNNING'].includes(row.status))
     throw new ApiError(
       409,

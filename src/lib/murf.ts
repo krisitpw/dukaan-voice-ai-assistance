@@ -1,6 +1,11 @@
 import 'server-only'
 import { ApiError } from './api-error'
-import { normalizeMurfSettings, type MurfSettings, type MurfSettingsInput } from './murf-contract'
+import {
+  matchingMurfVoice,
+  normalizeMurfSettings,
+  type MurfSettings,
+  type MurfSettingsInput,
+} from './murf-contract'
 import { resolveCredential } from './provider-credentials'
 import { getStore } from './mysql/store'
 
@@ -74,8 +79,8 @@ export async function murfVoices() {
 
 export async function murfVoiceSupportsLocale(settings: MurfSettings) {
   const voices = await murfVoices()
-  const voice = voices.find((candidate) => candidate.voiceId === settings.voiceId)
-  return Boolean(voice && (voice.locales.includes(settings.locale) || settings.locale === 'hi-IN'))
+  const voice = matchingMurfVoice(voices, settings.voiceId)
+  return Boolean(voice?.locales.includes(settings.locale))
 }
 
 export async function murfSpeechStreamWithKey(
@@ -112,11 +117,7 @@ export async function murfSpeechStreamWithKey(
 }
 
 export async function murfSpeechStream(text: string, rawSettings: Partial<MurfSettings>) {
-  return murfSpeechStreamWithKey(
-    text,
-    rawSettings,
-    await resolveCredential('murf', 'MURF_API_KEY'),
-  )
+  return murfSpeechStreamWithKey(text, rawSettings, await resolveCredential('murf', 'MURF_API_KEY'))
 }
 
 export async function activeMurfIntegration(requireDefault = true): Promise<MurfIntegration> {
@@ -155,5 +156,10 @@ export async function activeMurfIntegration(requireDefault = true): Promise<Murf
     sampleRate: integration.sampleRate,
     enabled: integration.enabled,
   })
-  return { ...settings, id: String(integration.id), model: settings.model, isDefault: integration.isDefault }
+  return {
+    ...settings,
+    id: String(integration.id),
+    model: settings.model,
+    isDefault: integration.isDefault,
+  }
 }

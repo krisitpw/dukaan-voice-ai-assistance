@@ -88,16 +88,29 @@ export function voiceTrigger(raw: string): ShopCommand | null {
     })
   }
   if (
-    /(?:insights|analytics|विश्लेषण|जानकारी|summary|सारांश|total sales|कुल बिक्री)/i.test(text) &&
-    !/\d|last|पिछले|yesterday|कल|year|साल/i.test(text)
+    /(?:insights|analytics|विश्लेषण|जानकारी|summary|सारांश|total sales|कुल बिक्री|today.?s? sales|yesterday.?s? sales|this week.?s? sales|this month.?s? sales|आज की बिक्री|कल की बिक्री)/i.test(
+      text,
+    ) &&
+    !/\d|last|पिछले|year|साल/i.test(text)
   )
     return make({
       action: 'insights',
-      period: /month|महीने|mahine/i.test(text)
-        ? 'Month'
-        : /week|हफ्ते|सप्ताह/i.test(text)
-          ? 'Week'
-          : 'Day',
+      analyticsView: /product.?wise|सामान.?वार/i.test(text)
+        ? 'products'
+        : /customer.?wise|ग्राहक.?वार/i.test(text)
+          ? 'customers'
+          : 'overview',
+      period: /yesterday|बीते दिन|कल की|kal ki/i.test(text)
+        ? 'Yesterday'
+        : /this month|इस महीने|is mahine/i.test(text)
+          ? 'ThisMonth'
+          : /this week|इस हफ्ते|is hafte/i.test(text)
+            ? 'ThisWeek'
+            : /month|महीने|mahine/i.test(text)
+              ? 'Month'
+              : /week|हफ्ते|सप्ताह/i.test(text)
+                ? 'Week'
+                : 'Day',
     })
   const units: Record<string, string> = {
     kg: 'kg',

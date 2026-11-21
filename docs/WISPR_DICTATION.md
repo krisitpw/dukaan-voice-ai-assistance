@@ -104,3 +104,7 @@ The existing 12 UI-render tests pass. Browser geometry remains unverified becaus
 ## Command-center expansion
 
 Dictation now uses the shared validated command service for customer/product drafts, stock, expenses, payments, supported queries/navigation and bill cancellation, with the existing DraftReview for non-bill drafts. Invoice WhatsApp requests open a separate reviewed persisted-invoice delivery; they never send immediately. See [the reliability report](VOICE_COMMAND_CENTER_RELIABILITY.md) for current test counts, migration status and remaining physical-device/provider gates. Earlier verification sections above describe earlier repairs, not the current acceptance total.
+
+## Agora-only command-center boundary
+
+Local Agora turns now use deterministic commands only and never invoke the global text LLM. Open-ended dictation may select an existing enabled platform LLM with the server-only, non-secret `DUKAAN_COMMAND_LLM_PROVIDER` setting; without an explicit choice, a global Sarvam default is not silently invoked. This setting never controls Agora's managed LLM. See [the Agora/Murf audit](AGORA_MURF_COMMAND_CENTER.md) for the current dependency map, managed tool protocol, tests and live verification gates.

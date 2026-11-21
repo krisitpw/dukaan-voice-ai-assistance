@@ -81,8 +81,9 @@ export async function trackService<T>(
   provider: string,
   units: number,
   run: () => Promise<T>,
+  base?: MySQLStore,
 ) {
-  const payload = await getStore()
+  const payload = base || (await getStore())
   const event = await payload.withShopLock(String(shop), async (tx) => {
     const { subscription, plan } = await requireFeature(
       shop,

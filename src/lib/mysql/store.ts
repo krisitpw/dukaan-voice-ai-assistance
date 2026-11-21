@@ -821,34 +821,68 @@ export class MySQLStore {
       daily: [...daily.values()],
     }
   }
+  async customerOutstanding(user: Actor, customerId?: string) {
+    scope({ collection: 'customers', user, overrideAccess: false }, 'read')
+    const shop = ownShop(user)
+    const rows = await this.rows(
+      `SELECT c.id,c.name,c.phone,c.openingBalance+COALESCE(b.dues,0)-COALESCE(p.received,0) AS balance
+      FROM dukaan_customers c
+      LEFT JOIN (SELECT customer,SUM(balanceDue) AS dues FROM dukaan_bills WHERE shop=? AND paymentStatus<>'cancelled' GROUP BY customer) b ON b.customer=c.id
+      LEFT JOIN (SELECT customer,SUM(CASE WHEN direction='refunded' THEN -amount ELSE amount END) AS received FROM dukaan_payments WHERE shop=? AND bill IS NULL GROUP BY customer) p ON p.customer=c.id
+      WHERE c.shop=? ${customerId ? 'AND c.id=?' : ''} ORDER BY balance DESC,c.id LIMIT 20`,
+      [shop, shop, shop, ...(customerId ? [customerId] : [])],
+    )
+    return rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      phone: String(row.phone),
+      balance: Number(row.balance),
+    }))
+  }
+  async productSales(user: Actor, from: string, to: string, productId?: string) {
+    scope({ collection: 'bills', user, overrideAccess: false }, 'read')
+    const rows = await this.rows(
+      `SELECT i.product,i.name,i.unit,SUM(i.quantity) AS quantity,SUM(i.total) AS sales
+      FROM dukaan_bill_items i JOIN dukaan_bills b ON b.id=i.bill
+      WHERE b.shop=? AND b.createdAt>=? AND b.createdAt<=? AND b.paymentStatus<>'cancelled' ${productId ? 'AND i.product=?' : ''}
+      GROUP BY i.product,i.name,i.unit ORDER BY sales DESC,i.name,i.product LIMIT 20`,
+      [ownShop(user), from, to, ...(productId ? [productId] : [])],
+    )
+    return rows.map((row) => ({
+      product: row.product ? String(row.product) : null,
+      name: String(row.name),
+      unit: String(row.unit),
+      quantity: Number(row.quantity),
+      sales: Number(row.sales),
+    }))
+  }
   async businessInsights(user: Actor, from: string, to: string) {
     scope({ collection: 'bills', user, overrideAccess: false }, 'read')
     const shop = ownShop(user)
-    const [summary, initial, payments, lowStock, lowCount, topProducts] = await Promise.all([
-      this.reportSummary(user, from, to),
-      this.rows(
-        `SELECT COALESCE(SUM(GREATEST(0,b.total-b.balanceDue-COALESCE(p.allocated,0))),0) AS amount
+    const [summary, initial, payments, lowStock, lowCount, productSales, customerBalances] =
+      await Promise.all([
+        this.reportSummary(user, from, to),
+        this.rows(
+          `SELECT COALESCE(SUM(GREATEST(0,b.total-b.balanceDue-COALESCE(p.allocated,0))),0) AS amount
         FROM dukaan_bills b LEFT JOIN (SELECT bill,SUM(CASE WHEN direction='refunded' THEN -amount ELSE amount END) AS allocated FROM dukaan_payments WHERE shop=? AND bill IS NOT NULL GROUP BY bill) p ON p.bill=b.id
         WHERE b.shop=? AND b.createdAt>=? AND b.createdAt<=? AND b.paymentStatus<>'cancelled'`,
-        [shop, shop, from, to],
-      ),
-      this.rows(
-        "SELECT COALESCE(SUM(CASE WHEN direction='refunded' THEN -amount ELSE amount END),0) AS amount FROM dukaan_payments WHERE shop=? AND paidAt>=? AND paidAt<=?",
-        [shop, from, to],
-      ),
-      this.rows(
-        'SELECT name,stock,unit FROM dukaan_products WHERE shop=? AND active=1 AND stock<=lowStockAt ORDER BY name,id LIMIT 100',
-        [shop],
-      ),
-      this.rows(
-        'SELECT COUNT(*) AS count FROM dukaan_products WHERE shop=? AND active=1 AND stock<=lowStockAt',
-        [shop],
-      ),
-      this.rows(
-        "SELECT i.name,i.unit,SUM(i.quantity) AS quantity,SUM(i.total) AS sales FROM dukaan_bill_items i JOIN dukaan_bills b ON b.id=i.bill WHERE b.shop=? AND b.createdAt>=? AND b.createdAt<=? AND b.paymentStatus<>'cancelled' GROUP BY i.name,i.unit ORDER BY sales DESC,i.name LIMIT 5",
-        [shop, from, to],
-      ),
-    ])
+          [shop, shop, from, to],
+        ),
+        this.rows(
+          "SELECT COALESCE(SUM(CASE WHEN direction='refunded' THEN -amount ELSE amount END),0) AS amount FROM dukaan_payments WHERE shop=? AND paidAt>=? AND paidAt<=?",
+          [shop, from, to],
+        ),
+        this.rows(
+          'SELECT name,stock,unit FROM dukaan_products WHERE shop=? AND active=1 AND stock<=lowStockAt ORDER BY name,id LIMIT 100',
+          [shop],
+        ),
+        this.rows(
+          'SELECT COUNT(*) AS count FROM dukaan_products WHERE shop=? AND active=1 AND stock<=lowStockAt',
+          [shop],
+        ),
+        this.productSales(user, from, to),
+        this.customerOutstanding(user),
+      ])
     // SQL DECIMAL performs aggregation; use the shared decimal layer for combining amounts.
     const received = sumDecimalAmounts([String(initial[0].amount), String(payments[0].amount)])
     return {
@@ -856,12 +890,9 @@ export class MySQLStore {
       collections: received,
       lowStock,
       lowStockCount: Number(lowCount[0].count),
-      topProducts: topProducts.map((row) => ({
-        name: String(row.name),
-        unit: String(row.unit),
-        quantity: Number(row.quantity),
-        sales: Number(row.sales),
-      })),
+      productSales,
+      topProducts: productSales.slice(0, 5),
+      customerBalances,
     }
   }
   async exportSnapshot(user: Actor) {

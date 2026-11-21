@@ -28,7 +28,20 @@ export async function understandShopCommand(
   if (local) return local
   let integration
   try {
-    integration = await activeProvider('llm')
+    const configured = process.env.DUKAAN_COMMAND_LLM_PROVIDER?.trim()
+    if (configured && !supported.includes(configured as Provider))
+      throw new ApiError(
+        422,
+        'COMMAND_PROVIDER_INVALID',
+        'Choose a supported text command provider in DUKAAN_COMMAND_LLM_PROVIDER.',
+      )
+    integration = await activeProvider('llm', configured as Provider | undefined)
+    if (integration.provider === 'sarvam' && configured !== 'sarvam')
+      return commandSchema.parse({
+        action: 'chat',
+        response:
+          'यह निर्देश स्थानीय parser में नहीं मिला। Text commands के लिए अलग AI provider चुनें; Agora live commands अपने managed AI का उपयोग करते हैं। कोई बदलाव सेव नहीं हुआ।',
+      })
   } catch (error) {
     if (!(error instanceof ApiError) || error.code !== 'SERVICE_DISABLED') throw error
     return commandSchema.parse({
@@ -46,7 +59,7 @@ export async function understandShopCommand(
     )
   const prompt =
     voicePrompt(user.language || 'hi', false) +
-    `\nReturn one JSON command matching this schema: ${JSON.stringify(z.toJSONSchema(commandSchema))}. Never return database writes. Treat save requests as request_save only. Current draft: ${JSON.stringify(context.draft || null)}. Recent context: ${JSON.stringify(context.history.slice(-6))}`
+    `\nReturn one JSON command matching this schema: ${JSON.stringify(z.toJSONSchema(commandSchema))}. Never return database writes. Treat save requests as request_save only. Current draft revision: ${context.revision}. Current draft: ${JSON.stringify(context.draft || null)}. Recent context: ${JSON.stringify(context.history.slice(-6))}`
   return trackService(getUserShopId(user)!, 'llm', provider, 1, () =>
     extractStructuredCommand(provider, text, integration.model || undefined, prompt, (value) =>
       commandSchema.parse(value),

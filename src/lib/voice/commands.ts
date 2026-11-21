@@ -78,7 +78,8 @@ export const commandSchema = z
       .max(50)
       .default([]),
     amount: z.number().positive().nullable().optional(),
-    period: z.enum(['Day', 'Week', 'Month']).default('Day'),
+    period: z.enum(['Day', 'Yesterday', 'Week', 'Month', 'ThisWeek', 'ThisMonth']).default('Day'),
+    analyticsView: z.enum(['overview', 'products', 'customers']).default('overview'),
     direction: z.enum(['add', 'remove']).default('add'),
   })
   .strict()
@@ -114,15 +115,32 @@ export async function runCommand(
         if (keys.length)
           where = {
             or: keys.flatMap((key) => [
-              { name: { equals: key } },
-              { name: { equals: productKey(key) } },
-              { sku: { equals: key } },
+              {
+                name: {
+                  [['stock', 'search_product'].includes(input.action) ? 'starts_with' : 'equals']:
+                    key,
+                },
+              },
+              {
+                name: {
+                  [['stock', 'search_product'].includes(input.action) ? 'starts_with' : 'equals']:
+                    productKey(key),
+                },
+              },
+              {
+                sku: {
+                  [['stock', 'search_product'].includes(input.action) ? 'starts_with' : 'equals']:
+                    key,
+                },
+              },
             ]),
           }
       }
       return store.find({
         collection,
-        pagination: false,
+        pagination: ['stock', 'search_product', 'search_customer', 'low_stock'].includes(
+          input.action,
+        ),
         limit: 100,
         where,
         user,
@@ -183,7 +201,9 @@ export async function runCommand(
   if (['stock', 'search_product', 'low_stock'].includes(input.action)) {
     const products = await find(
       'products',
-      input.action === 'low_stock' ? { stock: { less_than_equal_field: 'lowStockAt' } } : {},
+      input.action === 'low_stock'
+        ? { active: { equals: true }, stock: { less_than_equal_field: 'lowStockAt' } }
+        : {},
     )
     const docs =
       input.action === 'low_stock'
@@ -374,15 +394,20 @@ export async function runCommand(
       summary: 'आइटम अपडेट कर दिया है।',
     }
     context.draft = checkBillDraft(next)
+    next.summary = next.missing.length
+      ? next.missing[0]
+      : `${matchesByName[0].name}: ${matchesByName[0].quantity} ${matchesByName[0].unit}, ${money(Number(matchesByName[0].unitPrice))} प्रति ${matchesByName[0].unit}। कुल ${money(calculateBillAmounts(items, Number(next.data.discount || 0)).total)}। सेव करने से पहले पुष्टि करें।`
     return { response: next.summary, draft: next }
   }
   if (input.action === 'search_customer') {
-    const docs = customers.docs.filter((customer) =>
-      customer.name
-        .normalize('NFKC')
-        .trim()
-        .toLowerCase()
-        .includes(name.normalize('NFKC').trim().toLowerCase()),
+    const docs = customers.docs.filter(
+      (customer) =>
+        customer.phone === customerQuery ||
+        customer.name
+          .normalize('NFKC')
+          .trim()
+          .toLowerCase()
+          .includes(customerQuery.normalize('NFKC').trim().toLowerCase()),
     )
     return {
       response: docs.length
@@ -396,21 +421,8 @@ export async function runCommand(
   }
   if (input.action === 'dues') {
     if (!customer) return { response: 'किस ग्राहक का बकाया देखना है? पूरा नाम बताइए।' }
-    const [bills, payments] = await Promise.all([
-      find('bills', {
-        customer: { equals: customer.id },
-        paymentStatus: { not_equals: 'cancelled' },
-      }),
-      find('payments', { customer: { equals: customer.id }, bill: { equals: null } }),
-    ])
-    const balance =
-      Number(customer.openingBalance || 0) +
-      bills.docs.reduce((sum, bill) => sum + Number(bill.balanceDue || 0), 0) -
-      payments.docs.reduce(
-        (sum, payment) =>
-          sum + (payment.direction === 'received' ? 1 : -1) * Number(payment.amount),
-        0,
-      )
+    const rows = await store.customerOutstanding(user, customer.id)
+    const balance = rows[0]?.balance || 0
     return {
       response: `${customer.name} का बकाया ${money(balance)} है।`,
       data: { customer: customer.name, balance },

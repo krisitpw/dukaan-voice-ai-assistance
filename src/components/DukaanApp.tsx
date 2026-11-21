@@ -4,6 +4,7 @@ import { StockModule, CustomersModule, ExpensesModule } from './shop/BusinessMod
 import { InvoiceModule } from './shop/InvoiceModules'
 import ReportsModule from './shop/ReportsModule'
 import VoiceAITest from './voice/VoiceAITest'
+import type { VoiceNavControls } from './voice/voice-controls'
 import SettingsModule from './shop/SettingsModule'
 import { DashboardModule, BillsModule } from './shop/DashboardModules'
 import { authenticationRequest } from '@/lib/auth-request'
@@ -84,7 +85,15 @@ function Header({
   )
 }
 
-function BottomNav({ screen, go }: { screen: Screen; go: (s: Screen) => void }) {
+export function BottomNav({
+  screen,
+  go,
+  voiceControls,
+}: {
+  screen: Screen
+  go: (s: Screen) => void
+  voiceControls?: VoiceNavControls | null
+}) {
   const nav: { id: Screen; label: string; icon: IconName }[] = [
     { id: 'home', label: 'Home', icon: 'home' },
     { id: 'bills', label: 'Bills', icon: 'bill' },
@@ -98,10 +107,30 @@ function BottomNav({ screen, go }: { screen: Screen; go: (s: Screen) => void }) 
         <button
           key={n.id}
           className={`${screen === n.id ? 'active' : ''} ${n.id === 'voice' ? 'voice-nav' : ''}`}
-          onClick={() => go(n.id)}
+          aria-current={screen === n.id ? 'page' : undefined}
+          aria-label={n.id === 'voice' && screen === 'voice' ? voiceControls?.label : n.label}
+          aria-pressed={
+            n.id === 'voice' && screen === 'voice'
+              ? Boolean(voiceControls?.active && !voiceControls.muted)
+              : undefined
+          }
+          disabled={n.id === 'voice' && screen === 'voice' && voiceControls?.disabled}
+          onClick={() => {
+            if (n.id === 'voice' && screen === 'voice' && voiceControls) voiceControls.primary()
+            else go(n.id)
+          }}
         >
           <span className="nav-icon">
-            <Icon name={n.icon} />
+            <Icon
+              name={
+                n.id === 'voice' &&
+                screen === 'voice' &&
+                voiceControls?.active &&
+                voiceControls.muted
+                  ? 'mic-off'
+                  : n.icon
+              }
+            />
           </span>
           <small>{n.label}</small>
         </button>
@@ -199,10 +228,12 @@ function Voice({
   go,
   visible,
   onRecordsChanged,
+  onVoiceControlsChange,
 }: {
   go: Go
   visible: boolean
   onRecordsChanged: () => void
+  onVoiceControlsChange: (controls: VoiceNavControls | null) => void
 }) {
   const [savedBillId, setSavedBillId] = useState<string | null>(null)
   const [savedBillNumber, setSavedBillNumber] = useState<string | null>(null)
@@ -246,6 +277,7 @@ function Voice({
         embedded
         visible={visible}
         onBill={savedBill}
+        onControlsChange={onVoiceControlsChange}
         onNavigate={go}
         onRecordsChanged={onRecordsChanged}
         onNavigateToBills={() => go('bills')}
@@ -518,6 +550,7 @@ export default function App() {
   const [session, setSession] = useState<'loading' | 'signed-in' | 'signed-out'>('loading')
   const [screen, setScreen] = useState<Screen>('home')
   const [selectedBillId, setSelectedBillId] = useState<string | null>(null)
+  const [voiceControls, setVoiceControls] = useState<VoiceNavControls | null>(null)
   const recordsChanged = useCallback(() => notifyShopRecordsChanged(), [])
   const loadSession = async () => {
     try {
@@ -606,9 +639,14 @@ export default function App() {
     <div className="app-shell">
       <div className={`app ${screen === 'voice' ? 'voice-app' : ''}`}>
         <div key={screen}>{page}</div>
-        <Voice visible={screen === 'voice'} go={go} onRecordsChanged={recordsChanged} />
+        <Voice
+          visible={screen === 'voice'}
+          go={go}
+          onRecordsChanged={recordsChanged}
+          onVoiceControlsChange={setVoiceControls}
+        />
         {!['settings', 'customers', 'expenses', 'invoice', 'bill-detail'].includes(screen) && (
-          <BottomNav screen={screen} go={go} />
+          <BottomNav screen={screen} go={go} voiceControls={voiceControls} />
         )}
       </div>
     </div>

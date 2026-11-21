@@ -4,6 +4,7 @@ export type IconName =
   | 'home'
   | 'bill'
   | 'mic'
+  | 'mic-off'
   | 'box'
   | 'chart'
   | 'settings'
@@ -55,6 +56,11 @@ const paths: Record<IconName, React.ReactNode> = {
     <>
       <rect x="9" y="2" width="6" height="13" rx="3" />
       <path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6" />
+    </>
+  ),
+  'mic-off': (
+    <>
+      <path d="M9 6V5a3 3 0 0 1 6 0v7M9 10v2a3 3 0 0 0 4.3 2.7M5 11a7 7 0 0 0 12 5M19 11a7 7 0 0 1-.4 2.4M12 18v4M9 22h6M3 3l18 18" />
     </>
   ),
   box: (

@@ -489,6 +489,8 @@ test('analytics dispatches to the scoped database aggregate and preserves an uns
       lowStock: [{ name: 'Sugar', stock: 2, unit: 'kg' }],
       lowStockCount: 1,
       topProducts: [],
+      productSales: [],
+      customerBalances: [],
     }
   }
   await f.command({ action: 'draft_expense', query: 'Delivery', amount: 50 })
@@ -783,6 +785,9 @@ test('localhost live voice accepts Hindi bill additions and the reported Hinglis
     'नहीं, बिल्कुल सेव करो',
   ])
     assert.equal(isExplicitConfirmation(phrase), false, phrase)
+  const unclear = await send('कृपया कोई अनिश्चित कार्य समझें')
+  assert.equal(unclear.localFallback, true)
+  assert.equal(unclear.draft, null)
   const empty = await send('bill banao')
   await assert.rejects(
     confirmDraft(
@@ -1001,4 +1006,74 @@ test('test-only command contexts cannot open real invoice delivery', async () =>
     ),
     /tests cannot start invoice delivery/,
   )
+})
+
+test('local analytics triggers distinguish IST calendar periods and preserve exact phone searches', () => {
+  assert.equal(voiceTrigger('yesterday sales')?.period, 'Yesterday')
+  assert.equal(voiceTrigger('this week sales')?.period, 'ThisWeek')
+  assert.equal(voiceTrigger('this month sales')?.period, 'ThisMonth')
+  assert.equal(voiceTrigger('today sales')?.period, 'Day')
+})
+
+test('a Hindi rate-only follow-up edits the existing line and still needs confirmation', async () => {
+  const { textCommand } = await import('../src/lib/voice/text-command')
+  const f = fixture()
+  f.memory.records.products.push({
+    id: 'sugar',
+    shop: user.shop,
+    name: 'Sugar',
+    sku: 'SUG',
+    unit: 'kg',
+    salePrice: 50,
+    stock: 20,
+    active: true,
+  })
+  await f.command({ action: 'draft_bill', items: [{ name: 'Sugar', quantity: 2, unit: 'kg' }] })
+  const command = textCommand('40 रुपये किलो।', f.context)
+  assert.equal(command.action, 'update_bill_item')
+  const result = await f.command(command)
+  assert.equal((f.context.draft?.data.items as Row[])[0].unitPrice, 40)
+  assert.equal(calculateBillAmounts(f.context.draft?.data.items as Row[]).total, 80)
+  assert.match(result.response, /₹80/)
+  assert.equal(f.memory.records.bills.length, 0)
+  await f.save('हाँ')
+  assert.equal(f.memory.records.bills[0].items[0].unitPrice, 40)
+})
+
+test('rate-only follow-ups ask for missing or ambiguous products and reject incompatible units', async () => {
+  const { textCommand } = await import('../src/lib/voice/text-command')
+  const f = fixture()
+  const absent = textCommand('40 रुपये किलो।', f.context)
+  assert.equal(absent.action, 'chat')
+  assert.match(absent.response!, /किस सामान/)
+  f.context.draft = {
+    resource: 'bills',
+    revision: 1,
+    data: {
+      items: [
+        { name: 'Sugar', quantity: 2, unit: 'kg', unitPrice: 50 },
+        { name: 'Flour', quantity: 1, unit: 'kg', unitPrice: 45 },
+      ],
+    },
+    missing: [],
+    summary: '',
+  }
+  const ambiguous = textCommand('40 rupees per kg', f.context)
+  assert.equal(ambiguous.action, 'chat')
+  assert.match(ambiguous.response!, /किस सामान/)
+  const before = structuredClone(f.context.draft)
+  await f.command(ambiguous)
+  assert.deepEqual(f.context.draft, before)
+  f.context.draft.data.items = [(before.data.items as Row[])[0]]
+  const mismatch = textCommand('40 रुपये लीटर', f.context)
+  assert.equal(mismatch.action, 'chat')
+  assert.match(mismatch.response!, /इकाई/)
+  for (const raw of ['1..25 रुपये किलो', '-40 रुपये किलो', '1,25 रुपये किलो'])
+    assert.equal(textCommand(raw, f.context).action, 'chat')
+  const converted = textCommand('0.05 rupees per gram', f.context)
+  assert.equal(converted.items[0].unitPrice, 50)
+  assert.equal(textCommand('40 rupees per kg.', f.context).items[0]?.unitPrice, 40)
+  assert.match(textCommand('1..25 रुपये किलो', f.context).response!, /कीमत स्पष्ट/)
+  const spoken = textCommand('चालीस रुपये किलो', f.context)
+  assert.equal(spoken.items[0].unitPrice, 40)
 })

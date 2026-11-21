@@ -2,7 +2,7 @@ import 'server-only'
 import { randomUUID } from 'node:crypto'
 import { ApiError } from '../api-error'
 import type { MySQLStore } from '../mysql/store'
-import { money, periodRange } from '../shop-utils'
+import { money, voicePeriodRange } from '../shop-utils'
 import { productKey } from '../voice-products'
 import { draftMissing, fieldsForDraft, parseDraftFields } from './action-fields'
 import type { ShopCommand, CommandResult } from './commands'
@@ -77,13 +77,37 @@ export async function extendedCommand(
       'reportsEnabled',
       store,
     )
-    const range = periodRange(input.period)
+    const range = voicePeriodRange(input.period)
     const summary = await store.businessInsights(user, range.from, range.to)
     const { sales, expenses, collections, dues, billCount, lowStock, lowStockCount, topProducts } =
       summary
-    const data = { ...summary, period: input.period, range }
+    let productSales = summary.productSales
+    if (input.analyticsView === 'products' && input.query) {
+      const matches = await all('products', {
+        or: [
+          { name: { equals: input.query } },
+          { name: { equals: productKey(input.query) } },
+          { sku: { equals: input.query } },
+        ],
+      })
+      if (matches.docs.length !== 1)
+        return {
+          response: 'सामान का सही नाम या SKU बताइए; एक स्पष्ट मिलान चाहिए।',
+          draft: context.draft,
+        }
+      productSales = await store.productSales(user, range.from, range.to, matches.docs[0].id)
+    }
+    const data = { ...summary, productSales, period: input.period, range }
+    const detail =
+      input.analyticsView === 'products'
+        ? productSales
+            .map((p) => `${p.name}: ${p.quantity} ${p.unit}, ${money(p.sales)}`)
+            .join('। ')
+        : input.analyticsView === 'customers'
+          ? summary.customerBalances.map((c) => `${c.name}: ${money(c.balance)}`).join('। ')
+          : ''
     return {
-      response: `बिक्री ${money(sales)}, ${billCount} बिल, वसूली ${money(collections)}, खर्च ${money(expenses)}, बकाया ${money(dues)}। औसत बिल ${money(data.averageBill)}। बिक्री घटा खर्च ${money(data.salesLessExpenses)} है; यह वास्तविक मुनाफा नहीं है। कम स्टॉक ${lowStockCount} सामान में है।${topProducts.length ? ` सबसे अधिक बिक्री: ${topProducts.map((p) => `${p.name} ${money(p.sales)}`).join('। ')}।` : ''}`,
+      response: `${detail ? detail + '। ' : ''}बिक्री ${money(sales)}, ${billCount} बिल, वसूली ${money(collections)}, खर्च ${money(expenses)}, बकाया ${money(dues)}। औसत बिल ${money(data.averageBill)}। बिक्री घटा खर्च ${money(data.salesLessExpenses)} है; यह वास्तविक मुनाफा नहीं है। कम स्टॉक ${lowStockCount} सामान में है।${topProducts.length ? ` सबसे अधिक बिक्री: ${topProducts.map((p) => `${p.name} ${money(p.sales)}`).join('। ')}।` : ''}`,
       data,
       draft: context.draft,
     }

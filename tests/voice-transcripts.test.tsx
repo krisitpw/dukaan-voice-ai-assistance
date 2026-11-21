@@ -156,7 +156,14 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
     async logout() {
       calls.push('logout')
     }
-    async publish() {}
+    async publish(agentId: string, payload: string, options: Record<string, unknown>) {
+      assert.equal(agentId, session.agentUid)
+      assert.equal(options.customType, 'assistant.transcription')
+      const message = JSON.parse(payload)
+      assert.equal(message.message, 'Backend confirmed: bill saved')
+      assert.equal(message.priority, 'INTERRUPT')
+      calls.push('agent-speak')
+    }
     async renewToken() {}
     deliver(message: Record<string, unknown>) {
       assert(this.subscribed, 'No channel messages can arrive until RTM subscribe completes')
@@ -209,7 +216,9 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
         close() {
           calls.push('mic-close')
         },
-        async setMuted() {},
+        async setMuted(value: boolean) {
+          calls.push('mic-muted:' + value)
+        },
       }),
     },
   })
@@ -234,6 +243,14 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
   })
   try {
     assert(calls.indexOf('subscribe') < calls.indexOf('publish'))
+    await handle.speak('Backend confirmed: bill saved')
+    assert(calls.includes('agent-speak'))
+    await handle.mute(true)
+    await handle.mute(false)
+    assert.deepEqual(
+      calls.filter((call) => call.startsWith('mic-muted:')),
+      ['mic-muted:true', 'mic-muted:false'],
+    )
     const panels = conversationPanels(received, session.uid)
     assert.equal(panels.users[0]?.text, 'दो किलो चीनी')
     assert.equal(panels.response, 'बिल तैयार कर रहा हूँ।')

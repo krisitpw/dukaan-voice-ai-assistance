@@ -8,7 +8,7 @@ import type { VoiceSettings } from './catalog'
 import { ApiError } from '../api-error'
 import { trackService } from '../subscriptions'
 import { voicePrompt } from './prompt'
-import { understandShopCommand } from '../command-understanding'
+import { textCommand } from './text-command'
 import { getStore, type MySQLStore } from '../mysql/store'
 import {
   loadSession,
@@ -78,7 +78,11 @@ export async function conversationTurn(
   user: VoiceUser,
   input: unknown,
   base?: MySQLStore,
-  understandLocal: typeof understandShopCommand = understandShopCommand,
+  understandLocal: (
+    user: VoiceUser,
+    text: string,
+    context: Conversation,
+  ) => Promise<ShopCommand> = async (_user, text, context) => textCommand(text, context),
 ) {
   const body = turnSchema.parse(input),
     store = base || (await getStore()),

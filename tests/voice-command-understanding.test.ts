@@ -5,6 +5,9 @@ import { ApiError } from '../src/lib/api-error'
 import type { VoiceUser, Conversation } from '../src/lib/voice/repository'
 
 test('local voice uses shared structured understanding for natural app commands and validates model proposals', async (t) => {
+  let provider = 'openai'
+  const priorSetting = process.env.DUKAAN_COMMAND_LLM_PROVIDER
+  delete process.env.DUKAAN_COMMAND_LLM_PROVIDER
   let available = true,
     proposals: unknown = { action: 'navigate', screen: 'reports' }
   const calls: { text: string; prompt: string }[] = []
@@ -12,7 +15,7 @@ test('local voice uses shared structured understanding for natural app commands 
     namedExports: {
       activeProvider: async () => {
         if (!available) throw new ApiError(503, 'SERVICE_DISABLED', 'Disabled')
-        return { provider: 'openai', model: 'configured-model' }
+        return { provider, model: 'configured-model' }
       },
       extractIntent: async () => {
         throw new Error('Legacy intent interpreter must not handle full app commands')
@@ -59,6 +62,25 @@ test('local voice uses shared structured understanding for natural app commands 
   await assert.rejects(understandShopCommand(user, 'कृपया मेरी मदद कीजिए', context))
   proposals = { action: 'write_sql', query: 'unsafe' }
   await assert.rejects(understandShopCommand(user, 'कृपया मेरी मदद कीजिए', context))
+  proposals = { action: 'navigate', screen: 'reports' }
+  provider = 'sarvam'
+  const before = calls.length
+  assert.equal(
+    (await understandShopCommand(user, 'कृपया मेरा हिसाब वाला पन्ना दिखा दीजिए', context)).action,
+    'chat',
+  )
+  assert.equal(
+    calls.length,
+    before,
+    'A global Sarvam default must not silently interpret text commands',
+  )
+  process.env.DUKAAN_COMMAND_LLM_PROVIDER = 'sarvam'
+  assert.equal(
+    (await understandShopCommand(user, 'कृपया मेरा हिसाब वाला पन्ना दिखा दीजिए', context)).action,
+    'navigate',
+  )
+  delete process.env.DUKAAN_COMMAND_LLM_PROVIDER
+  if (priorSetting !== undefined) process.env.DUKAAN_COMMAND_LLM_PROVIDER = priorSetting
   available = false
   const response = await understandShopCommand(user, 'कृपया मेरी मदद कीजिए', context)
   assert.equal(response.action, 'chat')

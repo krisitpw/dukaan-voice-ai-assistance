@@ -29,12 +29,23 @@ export const defaultMurfSettings = {
 export const murfSettingsSchema = z
   .object({
     model: z.literal('FALCON'),
-    voiceId: z.string().trim().min(1).max(80).regex(/^[\w.-]+$/),
+    voiceId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .regex(/^[\w.-]+$/),
     locale: z.enum(['hi-IN', 'hi-LATN', 'en-IN']),
     baseUrl: z.enum(murfWebSocketEndpoints),
     rate: z.number().int().min(-50).max(50),
     pitch: z.number().int().min(-50).max(50),
-    sampleRate: z.union([z.literal(8000), z.literal(16000), z.literal(24000), z.literal(44100), z.literal(48000)]),
+    sampleRate: z.union([
+      z.literal(8000),
+      z.literal(16000),
+      z.literal(24000),
+      z.literal(44100),
+      z.literal(48000),
+    ]),
     enabled: z.boolean(),
   })
   .strict()
@@ -69,3 +80,17 @@ export const murfPreviewTexts = [
 
 export const MURF_AGORA_SECRET_SET = 'dukaan_dost_voice'
 export const MURF_AGORA_SECRET_KEY = 'murf_api_key'
+
+/** Murf catalogues expose both Falcon names and locale-prefixed IDs for a persona.
+ * Preserve the saved ID; use a unique catalogue match only to validate its locales.
+ */
+export function matchingMurfVoice<T extends { voiceId: string; locales: string[] }>(
+  voices: readonly T[],
+  voiceId: string,
+): T | undefined {
+  const exact = voices.find((voice) => voice.voiceId === voiceId)
+  if (exact) return exact
+  const persona = (id: string) => id.replace(/^[a-z]{2}-(?:[A-Z]{2}|LATN)-/, '').toLowerCase()
+  const matches = voices.filter((voice) => persona(voice.voiceId) === persona(voiceId))
+  return matches.length === 1 ? matches[0] : undefined
+}

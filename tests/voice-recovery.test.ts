@@ -180,3 +180,19 @@ test('expired, starting, closed, wrong-mode and expired-plan sessions cannot be 
     (error: any) => error.code === 'SUBSCRIPTION_REQUIRED',
   )
 })
+
+test('Agora recovery never silently resumes the independent Sarvam engine', async () => {
+  const f = fixture()
+  const before = f.row.context
+  await assert.rejects(
+    resumeVoiceSession(user, f.row.id, 'shop', f.store, 'agora'),
+    (error) => error instanceof Error && /different voice engine/.test(error.message),
+  )
+  assert.equal(f.row.context, before)
+  assert.equal(f.row.status, 'active')
+  assert.equal(f.writes(), 0)
+  assert.equal(
+    (await resumeVoiceSession(user, f.row.id, 'shop', f.store, 'sarvam')).engine,
+    'sarvam',
+  )
+})

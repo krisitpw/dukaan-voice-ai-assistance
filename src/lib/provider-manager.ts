@@ -9,7 +9,10 @@ import { providerCatalog, modelIssue, type AIProvider } from './provider-catalog
 import { murfSpeechStream } from './murf'
 import { normalizeMurfSettings, type MurfSettings } from './murf-contract'
 
-export async function activeProvider(capability: 'stt' | 'llm' | 'tts' | 'whatsapp' | 'transport') {
+export async function activeProvider(
+  capability: 'stt' | 'llm' | 'tts' | 'whatsapp' | 'transport',
+  provider?: AIProvider,
+) {
   const payload = await getStore()
   const result = await payload.find({
     collection: 'platform-integrations',
@@ -20,7 +23,7 @@ export async function activeProvider(capability: 'stt' | 'llm' | 'tts' | 'whatsa
       and: [
         { capability: { equals: capability } },
         { enabled: { equals: true } },
-        { isDefault: { equals: true } },
+        ...(provider ? [{ provider: { equals: provider } }] : [{ isDefault: { equals: true } }]),
       ],
     },
   })

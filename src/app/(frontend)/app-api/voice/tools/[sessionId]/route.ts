@@ -3,13 +3,15 @@ import { z } from 'zod'
 import { getPool } from '@/lib/mysql/database'
 import { getStore } from '@/lib/mysql/store'
 import { ApiError, errorResponse, readJson } from '@/lib/app-auth'
-import { withConversation, saveConversation, type VoiceUser } from '@/lib/voice/repository'
-import { executeVoiceCommand } from '@/lib/voice/assistant'
-import { commandSchema } from '@/lib/voice/commands'
+import { type VoiceUser } from '@/lib/voice/repository'
+import { executeAgoraTool } from '@/lib/voice/agora-tool'
 import { privateJSON } from '@/lib/voice/http'
+import { instrumentRoute } from '@/lib/performance'
 import { enforceRateLimit } from '@/lib/rate-limit'
-import { trackService } from '@/lib/subscriptions'
 export async function POST(request: Request, context: { params: Promise<{ sessionId: string }> }) {
+  return instrumentRoute('agora.tool', (req) => handle(req, context))(request)
+}
+async function handle(request: Request, context: { params: Promise<{ sessionId: string }> }) {
   try {
     const { sessionId } = await context.params
     z.uuid().parse(sessionId)
@@ -47,24 +49,7 @@ export async function POST(request: Request, context: { params: Promise<{ sessio
       String(typeof user.shop === 'object' ? user.shop!.id : user.shop) !== row.shop
     )
       throw new ApiError(403, 'TOOL_FORBIDDEN', 'Shop access is disabled.')
-    const body = await readJson(request),
-      command = commandSchema.parse(body.arguments ?? body)
-    const result = await trackService(row.shop, 'llm', 'agora', 1, () =>
-      withConversation(user, sessionId, async (tx, session, conversation) => {
-        const result = await executeVoiceCommand('agora', user, command, conversation, tx)
-        conversation.turnVersion = (conversation.turnVersion || 0) + 1
-        conversation.history.push({ role: 'assistant', content: result.response })
-        await saveConversation(tx, session, conversation)
-        return {
-          ...result,
-          draft: conversation.draft || null,
-          saved: false,
-          lastConfirmed: conversation.lastSaved || null,
-          confirmationRequired: Boolean(conversation.draft),
-          notice: 'Only the authenticated app confirmation endpoint can save this draft.',
-        }
-      }),
-    )
+    const result = await executeAgoraTool(user, sessionId, await readJson(request), store)
     return privateJSON(result)
   } catch (error) {
     return errorResponse(error)

@@ -1,13 +1,19 @@
 import 'server-only'
 import { createHash } from 'node:crypto'
-import { AgoraClient, Area, generateClientToken, generateConvoAIToken, secretRef } from 'agora-agents'
+import {
+  AgoraClient,
+  Area,
+  generateClientToken,
+  generateConvoAIToken,
+  secretRef,
+} from 'agora-agents'
 import { resolveCredential, credentialStatus } from '../provider-credentials'
 import { ApiError } from '../api-error'
 import { validateAgoraProjectCredentials } from '../integration-validation'
 import { getPool } from '../mysql/database'
 import type { VoiceSettings } from './catalog'
 import { voicePrompt } from './prompt'
-import { commandSchema } from './commands'
+import { agoraToolArguments } from './agora-tool'
 import { z } from 'zod'
 import { activeMurfIntegration, type MurfIntegration } from '../murf'
 import { MURF_AGORA_SECRET_KEY, MURF_AGORA_SECRET_SET } from '../murf-contract'
@@ -27,24 +33,29 @@ function upstreamFailure(error: unknown) {
     message?: unknown
   }
   const status = typeof value?.statusCode === 'number' ? value.statusCode : null
-  const reason = typeof value?.reason === 'string'
-    ? value.reason
-    : typeof value?.body?.reason === 'string'
-      ? value.body.reason
-      : null
-  const rawDetail = typeof value?.detail === 'string'
-    ? value.detail
-    : typeof value?.body?.detail === 'string'
-      ? value.body.detail
-      : status !== null
-        ? `Agora returned HTTP ${status}${reason ? ` (${reason})` : ''}.`
-        : typeof value?.message === 'string'
-          ? value.message
-          : 'Agora request failed.'
+  const reason =
+    typeof value?.reason === 'string'
+      ? value.reason
+      : typeof value?.body?.reason === 'string'
+        ? value.body.reason
+        : null
+  const rawDetail =
+    typeof value?.detail === 'string'
+      ? value.detail
+      : typeof value?.body?.detail === 'string'
+        ? value.body.detail
+        : status !== null
+          ? `Agora returned HTTP ${status}${reason ? ` (${reason})` : ''}.`
+          : typeof value?.message === 'string'
+            ? value.message
+            : 'Agora request failed.'
   // Error details can echo request values. Keep useful diagnostics while removing
   // credential-like values, long opaque tokens, and query-string contents.
   const message = rawDetail
-    .replace(/(api[_ -]?key|access[_ -]?token|secret|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+    .replace(
+      /(api[_ -]?key|access[_ -]?token|secret|authorization)\s*[:=]\s*[^\s,;]+/gi,
+      '$1=[redacted]',
+    )
     .replace(/\b[A-Za-z0-9_-]{24,}\b/g, '[redacted]')
     .replace(/([?&][^=&#]+)=([^&#\s]*)/g, '$1=[redacted]')
     .slice(0, 500)
@@ -69,9 +80,8 @@ export function reportAgoraStartupFailure(error: unknown, context: AgoraDiagnost
     message: upstream.message,
   }
   console.error('[Agora voice startup]', diagnostic)
-  const status = upstream.status && upstream.status >= 400 && upstream.status <= 599
-    ? upstream.status
-    : 502
+  const status =
+    upstream.status && upstream.status >= 400 && upstream.status <= 599 ? upstream.status : 502
   const code = upstream.reason
     ? `AGORA_${upstream.reason.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`
     : 'AGORA_REQUEST_FAILED'
@@ -142,7 +152,11 @@ export async function agoraCall<T>(
     )
       throw context
         ? reportAgoraStartupFailure(error, context)
-        : new ApiError(422, 'AGORA_ENDPOINT_NOT_APPROVED', 'Agora has not approved the selected LLM endpoint. Review the Agora managed configuration.')
+        : new ApiError(
+            422,
+            'AGORA_ENDPOINT_NOT_APPROVED',
+            'Agora has not approved the selected LLM endpoint. Review the Agora managed configuration.',
+          )
     if (context) throw reportAgoraStartupFailure(error, context)
     if (upstream.status === 401 || upstream.status === 403)
       throw new ApiError(
@@ -154,9 +168,16 @@ export async function agoraCall<T>(
 
     throw new ApiError(
       upstream.status && upstream.status >= 400 && upstream.status <= 599 ? upstream.status : 502,
-      upstream.reason ? `AGORA_${upstream.reason.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}` : 'AGORA_REQUEST_FAILED',
+      upstream.reason
+        ? `AGORA_${upstream.reason.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`
+        : 'AGORA_REQUEST_FAILED',
       upstream.message,
-      { provider: 'agora', httpStatus: upstream.status, agoraCode: upstream.reason, agoraRequestId: upstream.agoraRequestId },
+      {
+        provider: 'agora',
+        httpStatus: upstream.status,
+        agoraCode: upstream.reason,
+        agoraRequestId: upstream.agoraRequestId,
+      },
     )
   }
 }
@@ -176,9 +197,17 @@ export function buildAgent(
       'Agora voice sessions require Agora ARES speech recognition and Agora-managed OpenAI understanding. Sarvam cannot be placed in an Agora pipeline.',
     )
   if (settings.ttsProvider !== 'murf')
-    throw new ApiError(422, 'ENGINE_MISMATCH', 'Agora voice sessions use Murf for Hindi speech output.')
+    throw new ApiError(
+      422,
+      'ENGINE_MISMATCH',
+      'Agora voice sessions use Murf for Hindi speech output.',
+    )
   if (!murf)
-    throw new ApiError(422, 'MURF_CONFIGURATION', 'Configure and enable the Murf TTS integration first.')
+    throw new ApiError(
+      422,
+      'MURF_CONFIGURATION',
+      'Configure and enable the Murf TTS integration first.',
+    )
   return {
     instructions: voicePrompt(language, test, localFallback),
     greeting: {
@@ -198,8 +227,18 @@ export function buildAgent(
         language: language === 'en' ? 'en-IN' : 'hi-IN',
         params: {
           keywords: [
-            'दुकान दोस्त', 'चीनी', 'चावल', 'आटा', 'दाल', 'तेल',
-            'रमेश', 'उधार', 'बिल', 'भुगतान', 'नकद', 'यूपीआई',
+            'दुकान दोस्त',
+            'चीनी',
+            'चावल',
+            'आटा',
+            'दाल',
+            'तेल',
+            'रमेश',
+            'उधार',
+            'बिल',
+            'भुगतान',
+            'नकद',
+            'यूपीआई',
           ],
         },
       },
@@ -234,12 +273,17 @@ export function buildAgent(
                   name: 'ShopCommand',
                   description:
                     'Read scoped shop records or prepare a reviewed business draft. This tool never confirms or saves financial changes. Test mode cannot modify shop data.',
-                  parameters: z.toJSONSchema(commandSchema),
+                  parameters: z.toJSONSchema(agoraToolArguments),
                   execution: { mode: 'sync' },
                   server: {
                     method: 'POST',
                     url: tool.url,
                     headers: { Authorization: `Bearer ${tool.token}` },
+                    body: {
+                      arguments: '{{args.command}}',
+                      draftRevision: '{{args.draftRevision}}',
+                      toolCallId: '{{tool_call_id}}',
+                    },
                     timeout_ms: 20000,
                   },
                 },

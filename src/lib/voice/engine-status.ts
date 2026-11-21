@@ -1,13 +1,17 @@
 import 'server-only'
 import { getEngineSettings } from './engine-settings'
+import { defaultSarvamEngine } from './engines'
 import { credentialStatus } from '../provider-credentials'
 import { getStore } from '../mysql/store'
 import { agoraClient } from './agora'
 import { ApiError } from '../api-error'
 import { activeMurfIntegration } from '../murf'
 export async function engineReadiness() {
-  const [sarvam, agora, sc, ac] = await Promise.all([
-    getEngineSettings('sarvam'),
+  const sarvamSettings = await getEngineSettings('sarvam').then(
+    (settings) => ({ settings, valid: true }),
+    () => ({ settings: defaultSarvamEngine, valid: false }),
+  )
+  const [agora, sc, ac] = await Promise.all([
     getEngineSettings('agora'),
     credentialStatus('sarvam'),
     credentialStatus('agora'),
@@ -15,6 +19,9 @@ export async function engineReadiness() {
   const store = await getStore(),
     sarvamIssues: string[] = [],
     agoraIssues: string[] = []
+  const sarvam = sarvamSettings.settings
+  if (!sarvamSettings.valid)
+    sarvamIssues.push('Review the separate Sarvam engine settings; Agora remains independent.')
   if (!sc.configured) sarvamIssues.push('Save the Sarvam API key in its encrypted provider form.')
   for (const capability of ['stt', 'llm', 'tts'])
     if (
@@ -49,7 +56,9 @@ export async function engineReadiness() {
         agoraIssues.push('Save the Murf API key in its encrypted AI Provider configuration.')
     } catch (error) {
       agoraIssues.push(
-        error instanceof ApiError ? error.message : 'Review the enabled default Murf TTS integration.',
+        error instanceof ApiError
+          ? error.message
+          : 'Review the enabled default Murf TTS integration.',
       )
     }
   }

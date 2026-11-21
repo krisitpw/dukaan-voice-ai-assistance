@@ -111,13 +111,25 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     draft = (await command('add customer Ramesh phone +919000000003')).draft
     assert.equal(draft.resource, 'customers')
     const customerId = (await confirm(draft)).recordId
-    const added = await command('Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo')
+    let added = await command('Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo')
     assert.equal(
       added.draft?.resource,
       'bills',
       JSON.stringify({ response: added.response, resource: added.draft?.resource }),
     )
     assert.equal(added.totals.total, 100)
+    const rateCorrection = await command('40 रुपये किलो।')
+    assert.equal(rateCorrection.draft.data.items[0].unitPrice, 40)
+    assert.equal(rateCorrection.totals.total, 80)
+    assert.equal(rateCorrection.saved, false)
+    assert.equal(
+      (await store.count({ collection: 'bills', user, overrideAccess: false })).totalDocs,
+      0,
+    )
+    checks++
+    added = await command('50 rupees per kg')
+    assert.equal(added.totals.total, 100)
+
     const saved = await confirm(added.draft)
     const replay = await request(
       '/app-api/voice/conversation/confirm',

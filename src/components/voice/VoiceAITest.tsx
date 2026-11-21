@@ -14,7 +14,7 @@ import DraftReview from './DraftReview'
 import InvoiceDeliveryReview from './InvoiceDeliveryReview'
 import AIAvatar, { type AvatarState } from './AIAvatar'
 import LiveTranscript from './LiveTranscript'
-import AIResponse from './AIResponse'
+import type { VoiceNavControls } from './voice-controls'
 import VoiceBillPanel from './VoiceBillPanel'
 import ShopAccount from '../ShopAccount'
 import SessionRecoveryNotice from './SessionRecoveryNotice'
@@ -69,6 +69,7 @@ export default function VoiceAITest({
   onNavigate,
   onRecordsChanged,
   initialInputMode = 'live',
+  onControlsChange,
 }: {
   embedded?: boolean
   onBill?: (id: string) => void
@@ -77,6 +78,7 @@ export default function VoiceAITest({
   onNavigate?: (screen: VoiceScreen, id?: string) => void
   onRecordsChanged?: () => void
   initialInputMode?: 'live' | 'dictation'
+  onControlsChange?: (controls: VoiceNavControls | null) => void
 }) {
   const [inputMode, setInputMode] = useState<'live' | 'dictation'>(initialInputMode)
   const [dictationText, setDictationText] = useState('')
@@ -192,6 +194,7 @@ export default function VoiceAITest({
     [notice, setNotice] = useState(''),
     [status, setStatus] = useState('Ready'),
     [muted, setMuted] = useState(false),
+    [muting, setMuting] = useState(false),
     [recording, setRecording] = useState(false),
     [microphone, setMicrophone] = useState('Not requested'),
     [agent, setAgent] = useState(false),
@@ -225,8 +228,6 @@ export default function VoiceAITest({
     commandQueue = useRef(createVoiceCommandQueue()),
     rtc = useRef<RTCHandle | null>(null),
     rtcAbort = useRef<AbortController | null>(null),
-    receiptAudio = useRef<HTMLAudioElement | null>(null),
-    receiptUrl = useRef<string | null>(null),
     recorder = useRef<Awaited<ReturnType<typeof browserRecorder>> | null>(null),
     micPending = useRef(false),
     audioAbort = useRef<AbortController | null>(null),
@@ -234,6 +235,7 @@ export default function VoiceAITest({
     playback = useRef<(() => void) | null>(null),
     playing = useRef(false),
     mutedRef = useRef(false),
+    mutePending = useRef(false),
     alive = useRef(true),
     epoch = useRef(0),
     began = useRef(0),
@@ -242,8 +244,6 @@ export default function VoiceAITest({
     lastLocalUid = useRef<string | undefined>(undefined),
     draftRef = useRef<Draft | null>(null),
     confirming = useRef(false),
-    finishing = useRef(false),
-    pendingBillId = useRef<string | null>(null),
     ending = useRef<Promise<boolean> | null>(null),
     dismissedRevision = useRef<number | null>(null),
     lastNavigation = useRef(''),
@@ -266,8 +266,6 @@ export default function VoiceAITest({
       playback.current?.()
       rtcAbort.current?.abort()
       void rtc.current?.leave()
-      receiptAudio.current?.pause()
-      if (receiptUrl.current) URL.revokeObjectURL(receiptUrl.current)
       urls.current.forEach(URL.revokeObjectURL)
       if (active.current)
         void fetch('/app-api/voice/session/stop', {
@@ -515,6 +513,11 @@ export default function VoiceAITest({
             : 'Bill ready · waiting for confirmation',
         )
       } else setStatus('Local voice mode ready · listening')
+      if (!mutedRef.current)
+        void speakAgoraReceipt(sessionId, result.response).catch(() => {
+          if (active.current?.sessionId === sessionId)
+            setNotice('The response is ready above. Audio playback is unavailable.')
+        })
       setNotice('Local voice mode is ready. Shop actions use your authenticated local application.')
     } catch (e) {
       if (lifetime === epoch.current && alive.current) {
@@ -651,6 +654,7 @@ export default function VoiceAITest({
         ? await shopAPI('/app-api/voice/session/resume', {
             sessionId: resumeId,
             mode: embedded ? 'shop' : mode,
+            engine: embedded ? 'agora' : selected,
           })
         : await shopAPI('/app-api/voice/session/start', {
             engine: selected,
@@ -900,103 +904,19 @@ export default function VoiceAITest({
       if (alive.current) setBusy(false)
     }
   }
-  async function playMurfReceipt(sessionId: string, text: string) {
-    const lifetime = epoch.current
-    const response = await fetch('/app-api/voice/session/receipt', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, text }),
-      cache: 'no-store',
-    })
-    if (!response.ok) {
-      const result = await response.json().catch(() => null)
-      throw new Error(result?.error?.message || 'Murf could not speak the final confirmation.')
-    }
-    const data = await response.blob()
+  async function speakAgoraReceipt(sessionId: string, text: string) {
     if (
-      embedded &&
-      (mutedRef.current ||
-        !alive.current ||
-        lifetime !== epoch.current ||
-        active.current?.sessionId !== sessionId)
-    ) {
-      return
-    }
-    const url = URL.createObjectURL(data),
-      audio = new Audio(url)
-    receiptUrl.current = url
-    receiptAudio.current = audio
-    try {
-      await audio.play()
-      await new Promise<void>((resolve, reject) => {
-        audio.onended = () => resolve()
-        audio.onerror = () => reject(new Error('Final Murf audio playback failed.'))
-        audio.onpause = () => {
-          if (!audio.ended) reject(new Error('Final Murf audio playback was interrupted.'))
-        }
-      })
-    } finally {
-      audio.pause()
-      audio.src = ''
-      URL.revokeObjectURL(url)
-      receiptAudio.current = null
-      receiptUrl.current = null
-    }
-  }
-  async function finishBillingTask(text: string, billId?: string) {
-    if (finishing.current) return
-    finishing.current = true
-    const value = active.current
-    if (billId) pendingBillId.current = billId
-    setBusy(true)
-    setStatus(
-      billId ? 'Bill completed · speaking final confirmation' : 'Cancelled · speaking confirmation',
+      active.current?.sessionId !== sessionId ||
+      active.current.engine !== 'agora' ||
+      mutedRef.current
     )
-    try {
-      mutedRef.current = true
-      setMuted(true)
-      await rtc.current?.mute(true).catch(() => {})
-      if (value?.engine === 'agora') {
-        setSpeaking(true)
-        try {
-          await playMurfReceipt(value.sessionId, text)
-        } finally {
-          setSpeaking(false)
-        }
-      }
-    } catch (error) {
-      setNotice(
-        `${billId ? 'Bill saved' : 'No bill was saved'}, but the final voice confirmation could not play. Disconnecting safely. ${(error as Error).message}`,
-      )
-    } finally {
-      const stopped = await end(true)
-      finishing.current = false
-      setBusy(false)
-      if (billId && !stopped)
-        setNotice(
-          'Bill saved. Your microphone is disconnected; retry End session to stop the Agora agent.',
-        )
-    }
+      return
+    if (!rtc.current)
+      throw new Error('Agora audio is disconnected. The saved result remains visible.')
+    await rtc.current.speak(text)
   }
   async function cancelBillingTask() {
-    if (embedded) {
-      await cancelDraftTask()
-      return
-    }
-    const value = active.current
-    if (value && value.mode !== 'shop') return
-    draftRef.current = null
-    setDraft(null)
-    setReview(false)
-    if (value) await finishBillingTask('ठीक है! बिल कैंसिल कर दिया गया है।')
-    else if (lastSessionId.current) {
-      await shopAPI('/app-api/voice/session/stop', {
-        sessionId: lastSessionId.current,
-        preserveDraft: false,
-      }).catch(() => {})
-      setNotice('The unsaved bill draft was cancelled. No bill was saved.')
-      setStatus('Disconnected')
-    }
+    await cancelDraftTask()
   }
   async function cancelDraftTask() {
     const pending = draftRef.current
@@ -1033,7 +953,6 @@ export default function VoiceAITest({
       playing.current = false
       setSpeaking(false)
       mutedRef.current = true
-      receiptAudio.current?.pause()
       await rtc.current?.leave()
       rtc.current = null
       let stopError: Error | null = null
@@ -1075,10 +994,6 @@ export default function VoiceAITest({
       if (clearDraft) setReview(false)
       setStatus('Disconnected')
       setBusy(false)
-      const completedBill = pendingBillId.current
-      pendingBillId.current = null
-      if (completedBill) setCompleted(true)
-      if (completedBill) onBill?.(completedBill)
       return true
     })()
     ending.current = operation
@@ -1120,8 +1035,7 @@ export default function VoiceAITest({
       setError(message)
       append('assistant', message)
       if (value.engine === 'agora' && value.localToolFallback && !mutedRef.current) {
-        rtc.current?.stopPlayback()
-        void playMurfReceipt(value.sessionId, message).catch(() =>
+        void speakAgoraReceipt(value.sessionId, message).catch(() =>
           setNotice('बिल की बाकी जानकारी ऊपर दी गई है। आवाज़ का जवाब नहीं चल पाया।'),
         )
       }
@@ -1151,8 +1065,7 @@ export default function VoiceAITest({
           onBill?.(result.recordId)
           setStatus('बिल सेव हो गया। अगला काम बताइए।')
           if (value.engine === 'agora' && !mutedRef.current) {
-            rtc.current?.stopPlayback()
-            void playMurfReceipt(value.sessionId, receipt).catch(() =>
+            void speakAgoraReceipt(value.sessionId, receipt).catch(() =>
               setNotice('बिल सेव हो गया। आवाज़ का जवाब नहीं चल पाया।'),
             )
           } else if (value.engine === 'sarvam')
@@ -1168,8 +1081,12 @@ export default function VoiceAITest({
         const customerName = String(result.customerName || latest.data.customerName || 'आपका')
         const finalReceipt = `हो गया! ${customerName} का बिल सफलतापूर्वक बन गया है। कुल राशि ${money(Math.max(0, total))} है।`
         append('assistant', finalReceipt)
-        if (value.engine === 'agora') await finishBillingTask(finalReceipt, result.recordId)
-        else {
+        if (value.engine === 'agora') {
+          onBill?.(result.recordId)
+          void speakAgoraReceipt(value.sessionId, finalReceipt).catch(() =>
+            setNotice('Saved. Agora speech is unavailable; the receipt remains visible.'),
+          )
+        } else {
           onBill?.(result.recordId)
           void speak(receipt, value.sessionId, epoch.current).catch(() =>
             setNotice('Saved. The text receipt is ready; speech playback failed.'),
@@ -1177,6 +1094,10 @@ export default function VoiceAITest({
         }
         return
       }
+      if (value.engine === 'agora')
+        void speakAgoraReceipt(value.sessionId, receipt).catch(() =>
+          setNotice('Saved. Agora speech is unavailable; the receipt remains visible.'),
+        )
       if (value.engine === 'sarvam')
         void speak(receipt, value.sessionId, epoch.current).catch(() =>
           setNotice('Saved. The text receipt is ready; speech playback failed.'),
@@ -1190,14 +1111,18 @@ export default function VoiceAITest({
     }
   }
   async function toggleMute() {
-    const value = !muted
+    if (!active.current || mutePending.current) return
+    mutePending.current = true
+    setMuting(true)
+    const value = !mutedRef.current
+    const sessionId = active.current.sessionId
     try {
       await rtc.current?.mute(value)
+      if (active.current?.sessionId !== sessionId) return
       setMuted(value)
       mutedRef.current = value
       if (value) {
         interrupt()
-        receiptAudio.current?.pause()
         if (listenRetry.current) clearTimeout(listenRetry.current)
         recorder.current?.cancel()
         recorder.current = null
@@ -1208,6 +1133,9 @@ export default function VoiceAITest({
       }
     } catch {
       setError('माइक की स्थिति नहीं बदल पाई। फिर कोशिश करें।')
+    } finally {
+      mutePending.current = false
+      if (alive.current) setMuting(false)
     }
   }
   async function sampleSarvam() {
@@ -1276,6 +1204,53 @@ export default function VoiceAITest({
   const latestAssistantMessage = [...messages]
     .reverse()
     .find((message) => message.role === 'assistant')?.text
+  useEffect(() => {
+    if (!embedded || !onControlsChange) return
+    onControlsChange({
+      disabled:
+        busy ||
+        muting ||
+        (inputMode === 'live' &&
+          !session &&
+          (!engines || (!recoverSessionId && (issues.length > 0 || usageLimited)))),
+      active: Boolean(session),
+      muted,
+      label:
+        inputMode === 'dictation'
+          ? 'Focus dictation command'
+          : session
+            ? muted
+              ? 'Unmute conversation'
+              : 'Mute conversation'
+            : 'Start voice assistant',
+      primary: () => {
+        if (inputMode === 'dictation') document.getElementById('dictation-command')?.focus()
+        else if (session) void toggleMute()
+        else void start(engine, undefined, recoverSessionId || undefined)
+      },
+    })
+  }, [
+    embedded,
+    onControlsChange,
+    inputMode,
+    busy,
+    muting,
+    session,
+    muted,
+    engines,
+    recoverSessionId,
+    issues.length,
+    usageLimited,
+    engine,
+    language,
+    mode,
+  ])
+  useEffect(() => () => onControlsChange?.(null), [onControlsChange])
+  const dictating = inputMode === 'dictation'
+  const dictationPanels = conversationPanels([], undefined, dictationMessages)
+  const displayedReply = dictating
+    ? dictationPanels.response
+    : assistantReply || panelContent.response || latestAgentTranscript || latestAssistantMessage
   if (embedded && !visible) {
     if (!session && !busy) return null
     return (
@@ -1319,9 +1294,7 @@ export default function VoiceAITest({
     )
   }
   if (embedded) {
-    const dictating = inputMode === 'dictation'
     const displayedDraft = dictating ? dictationDraft : draft
-    const dictationPanels = conversationPanels([], undefined, dictationMessages)
     return (
       <main className="voice-reference-screen">
         <div
@@ -1342,6 +1315,34 @@ export default function VoiceAITest({
             </button>
           ))}
         </div>
+        {!dictating && (
+          <div
+            className="mb-3 flex items-center justify-center gap-2"
+            aria-label="Live conversation controls"
+          >
+            <button
+              type="button"
+              aria-label={muted ? 'Unmute conversation' : 'Mute conversation'}
+              aria-pressed={muted}
+              title={muted ? 'Unmute conversation' : 'Mute conversation'}
+              disabled={!session || busy || muting}
+              onClick={() => void toggleMute()}
+              className="grid size-11 place-items-center rounded-full border border-green-200 bg-white text-green-800 disabled:opacity-40"
+            >
+              <Icon name={muted ? 'mic' : 'mic-off'} size={21} />
+            </button>
+            <button
+              type="button"
+              aria-label="Close conversation"
+              title="Close conversation"
+              disabled={!session || busy}
+              onClick={() => void end(false)}
+              className="grid size-11 place-items-center rounded-full border border-slate-200 bg-white text-red-600 disabled:opacity-40"
+            >
+              ×
+            </button>
+          </div>
+        )}
         {session && (
           <p className="mb-3 text-center text-xs text-slate-500">
             Close the live conversation to switch input modes.
@@ -1351,12 +1352,17 @@ export default function VoiceAITest({
           <section className="voice-assistant-column" aria-label="Dukaan AI voice assistant">
             <div className="voice-avatar-stage">
               <AIAvatar state={dictating ? (dictationBusy ? 'thinking' : 'idle') : avatarState} />
-              <h2>
-                {language === 'hi'
-                  ? 'नमस्ते! आज किसका बिल बनाना है?'
-                  : language === 'hinglish'
-                    ? 'Namaste! Aaj kiska bill banana hai?'
-                    : 'Hello! Who are we making a bill for today?'}
+              <h2
+                aria-live="polite"
+                aria-atomic="true"
+                className={displayedReply ? 'text-base! font-medium! leading-relaxed!' : undefined}
+              >
+                {displayedReply ||
+                  (language === 'hi'
+                    ? 'नमस्ते! आज किसका बिल बनाना है?'
+                    : language === 'hinglish'
+                      ? 'Namaste! Aaj kiska bill banana hai?'
+                      : 'Hello! Who are we making a bill for today?')}
               </h2>
             </div>
             <LiveTranscript
@@ -1366,18 +1372,6 @@ export default function VoiceAITest({
               listening={!dictating && liveReady && !muted}
               paused={!dictating && muted}
               compact
-            />
-            <AIResponse
-              response={
-                dictating
-                  ? dictationPanels.response
-                  : assistantReply ||
-                    panelContent.response ||
-                    latestAgentTranscript ||
-                    latestAssistantMessage
-              }
-              language={language}
-              simple
             />
           </section>
           {displayedDraft &&
@@ -1434,7 +1428,7 @@ export default function VoiceAITest({
             />
           )}
           <section
-            className={dictating ? 'col-span-full min-w-0' : 'voice-control-dock col-span-full'}
+            className="col-span-full flex min-w-0 flex-col items-center gap-3"
             aria-label="Voice controls"
           >
             {dictating ? (
@@ -1524,7 +1518,7 @@ export default function VoiceAITest({
                     </button>
                   </div>
                 )}
-                <div className="voice-control-row">
+                <div className="flex justify-center">
                   <button
                     type="button"
                     className="grid size-11 place-items-center rounded-full border border-white bg-white text-slate-600 shadow-md disabled:opacity-40"
@@ -1550,41 +1544,12 @@ export default function VoiceAITest({
                       <path d="M5 9h2m3 0h1m3 0h1m3 0h1M5 12h2m3 0h1m3 0h1m3 0h1M7 15h10" />
                     </svg>
                   </button>
-                  <button
-                    type="button"
-                    className={`voice-microphone ${session && !muted ? 'is-active' : ''} ${avatarState === 'listening' ? 'is-listening' : ''}`}
-                    disabled={
-                      busy ||
-                      (!session &&
-                        (!engines || (!recoverSessionId && (issues.length > 0 || usageLimited))))
-                    }
-                    onClick={
-                      session
-                        ? () => void toggleMute()
-                        : () => void start(engine, undefined, recoverSessionId || undefined)
-                    }
-                    aria-label={
-                      session
-                        ? muted
-                          ? 'Unmute conversation'
-                          : 'Mute conversation'
-                        : 'Start voice assistant'
-                    }
-                    aria-pressed={Boolean(session && !muted)}
-                  >
-                    <Icon name={muted ? 'pause' : 'mic'} size={28} />
-                  </button>
-                  <button
-                    type="button"
-                    className="voice-cancel-button"
-                    aria-label="Close conversation"
-                    title="Close conversation"
-                    onClick={() => void end(false)}
-                    disabled={busy || !session}
-                  >
-                    ×
-                  </button>
                 </div>
+                {!session && (
+                  <p className="text-center text-xs text-slate-500">
+                    Use the Voice button in the bottom bar to start.
+                  </p>
+                )}
                 <div className="sr-only" role="status">
                   {busy
                     ? 'Connecting…'

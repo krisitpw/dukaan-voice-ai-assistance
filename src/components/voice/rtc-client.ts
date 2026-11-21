@@ -28,6 +28,7 @@ export type RTCHandle = {
   leave: () => Promise<void>
   mute: (muted: boolean) => Promise<void>
   stopPlayback: () => void
+  speak: (text: string) => Promise<void>
   resumePlayback: () => void
   renew: () => Promise<void>
 }
@@ -218,6 +219,16 @@ export async function connectRTC(
         remote?.setVolume(value ? 0 : 100)
       },
       stopPlayback: () => remote?.setVolume(0),
+      speak: async (text) => {
+        assertOpen()
+        if (isMuted) return
+        remote?.setVolume(100)
+        await toolkit.speak(session.agentUid, {
+          text,
+          priority: kit.ChatMessagePriority.INTERRUPTED,
+          interruptable: true,
+        })
+      },
       resumePlayback: () => {
         remote?.setVolume(isMuted ? 0 : 100)
         remote?.play()

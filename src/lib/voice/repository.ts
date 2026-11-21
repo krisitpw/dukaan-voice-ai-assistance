@@ -32,6 +32,8 @@ export type Conversation = {
   usageId?: string
   processed?: Record<string, unknown>
   processedTurnIds?: string[]
+  agoraToolIds?: string[]
+  agoraTools?: Record<string, { hash: string; result: Record<string, unknown> }>
   navigation?: VoiceNavigation | 'bills'
   pendingEdit?: { resource: 'bills' | 'products' | 'customers' | 'expenses' }
   suspendedBill?: Draft

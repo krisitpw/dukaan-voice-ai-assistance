@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { Children, type ReactElement } from 'react'
+import { BottomNav } from '../src/components/DukaanApp'
 import { renderToStaticMarkup } from 'react-dom/server'
 import VoiceAITest from '../src/components/voice/VoiceAITest'
 import AIAvatar from '../src/components/voice/AIAvatar'
@@ -38,10 +40,14 @@ test('shop voice mode keeps provider diagnostics out of the minimal assistant sc
     /Conversation language|Tap the microphone|Pause microphone|Resume microphone|आवाज़ से बिल बनाएँ/,
   )
   assert.match(html, /Type a bill manually/)
-  assert.match(html, /Start voice assistant/)
+  assert.match(html, /Voice button in the bottom bar/)
   assert.match(html, /dukaan-assistant.webp/)
   assert.match(html, /आपकी बात/)
-  assert.match(html, /दुकान साथी का जवाब/)
+  assert.doesNotMatch(
+    html,
+    /दुकान साथी का जवाब|voice-ai-response|voice-control-dock|voice-microphone/,
+  )
+  assert.match(html, /Live conversation controls|Mute conversation/)
   assert.doesNotMatch(html, /Live Speech to Text|AI Response/)
   assert.match(html, /Close conversation/)
 })
@@ -300,4 +306,52 @@ test('an empty live bill explains what to say instead of showing the raw schema 
   )
   assert.match(html, /कम से कम एक सामान और उसकी मात्रा बताइए/)
   assert.doesNotMatch(html, /Too small|expected array/)
+})
+
+test('the existing bottom Voice button starts or mutes voice only when the Voice screen is selected', () => {
+  let primary = 0,
+    navigations: string[] = []
+  const controls = {
+    active: false,
+    muted: false,
+    disabled: false,
+    label: 'Start voice assistant',
+    primary: () => {
+      primary++
+    },
+  }
+  const current = BottomNav({
+    screen: 'voice',
+    go: (s) => navigations.push(s),
+    voiceControls: controls,
+  })
+  const findVoice = (node: ReactElement) =>
+    (
+      Children.toArray((node.props as { children: unknown }).children as any) as ReactElement<{
+        onClick: () => void
+      }>[]
+    ).find((button) => String(button.key).includes('voice'))!
+  findVoice(current).props.onClick()
+  assert.equal(primary, 1)
+  assert.equal(navigations.length, 0)
+  const other = BottomNav({
+    screen: 'home',
+    go: (s) => navigations.push(s),
+    voiceControls: controls,
+  })
+  findVoice(other).props.onClick()
+  assert.equal(primary, 1)
+  assert.deepEqual(navigations, ['voice'])
+  const html = renderToStaticMarkup(current)
+  assert.equal((html.match(/aria-label="Start voice assistant"/g) || []).length, 1)
+  assert.equal((html.match(/<button/g) || []).length, 5)
+  const muted = renderToStaticMarkup(
+    <BottomNav
+      screen="voice"
+      go={() => {}}
+      voiceControls={{ ...controls, active: true, muted: true, label: 'Unmute conversation' }}
+    />,
+  )
+  assert.match(muted, /Unmute conversation/)
+  assert.match(muted, /aria-pressed="false"/)
 })

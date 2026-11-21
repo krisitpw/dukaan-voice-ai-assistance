@@ -17,6 +17,7 @@ const env: NodeJS.ProcessEnv = {
   ...process.env,
   MYSQL_DATABASE: database,
   DUKAAN_TEST_ISOLATION: '1',
+  SARVAM_API_KEY: '',
   PROVIDER_CREDENTIALS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
 }
@@ -81,6 +82,15 @@ try {
     'tsx',
     '--test',
     'tests/voice-http.test.ts',
+  ])
+  await run([
+    'exec',
+    'node',
+    '--conditions=react-server',
+    '--import',
+    'tsx',
+    '--test',
+    'tests/agora-no-sarvam.test.ts',
   ])
 } finally {
   if (server?.pid) {
