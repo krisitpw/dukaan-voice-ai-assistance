@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { planInput, integrationInput } from '../platform-validation'
+import { customerPhone } from '../customer-phone'
 
 const text = (max = 200) => z.string().trim().max(max)
 const required = (max = 200) => text(max).min(1)
@@ -73,7 +74,7 @@ export const schemas = {
   customers: z
     .object({
       name: required(140),
-      phone: required(20),
+      phone: required(20).transform(customerPhone),
       address: text(500).nullish(),
       openingBalance: z.number().finite().default(0),
       notes: text(1000).nullish(),

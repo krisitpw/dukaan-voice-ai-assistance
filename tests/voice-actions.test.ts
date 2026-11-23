@@ -18,6 +18,7 @@ import { schemas } from '../src/lib/mysql/schema'
 import { ApiError } from '../src/lib/api-error'
 import { normalizeTranscripts, conversationPanels } from '../src/lib/voice/transcripts'
 import { calculateBillAmounts } from '../src/lib/bill-calculations'
+import { customerPhone } from '../src/lib/customer-phone'
 
 process.env.PROVIDER_CREDENTIALS_ENCRYPTION_KEY = randomBytes(32).toString('base64')
 const user = { id: 'owner', shop: 'shop-one', active: true, collection: 'users' } as VoiceUser
@@ -312,7 +313,7 @@ test('existing records are scoped, ambiguous matches do not edit, and stale edit
   assert.equal(f.context.draft!.operation, 'update')
   f.memory.records.customers[0].updatedAt = '2026-11-02T00:00:00.000Z'
   await assert.rejects(f.save(), (error: any) => error.code === 'RECORD_CHANGED')
-  assert.equal(f.context.draft!.data.phone, '9876543210')
+  assert.equal(f.context.draft!.data.phone, '+919876543210')
   assert.equal(f.memory.records.customers[0].phone, '1111111111')
   f.context.draft = undefined
   f.memory.records.customers.push({ ...f.memory.records.customers[0], id: 'c2' })
@@ -381,7 +382,10 @@ test('customer, product and expense edits update the existing record after confi
     await f.save('save changes')
     assert.equal(f.memory.records[resource].length, 1)
     for (const [key, value] of Object.entries(fields))
-      assert.equal(f.memory.records[resource][0][key], value)
+      assert.equal(
+        f.memory.records[resource][0][key],
+        key === 'phone' ? customerPhone(String(value)) : value,
+      )
   }
 })
 test('stock, customer payment and expense drafts remain confirmation-only entries', async () => {
@@ -837,4 +841,290 @@ test('asking whose bill was saved reads the persisted invoice without starting a
     total: 999,
   })
   await assert.rejects(f.command({ action: 'get_bill_summary', query: 'last' }), /not found/i)
+})
+
+test('phone formats resolve a single customer and keep ambiguous matches out of bills', async () => {
+  const f = fixture()
+  f.memory.records.customers.push({
+    id: 'phone-customer',
+    name: 'Ramesh',
+    phone: '+919876543210',
+    shop: 'shop-one',
+  })
+  for (const query of [
+    '9876543210',
+    '919876543210',
+    '+91 98765 43210',
+    '09876543210',
+    '९८७६५४३२१०',
+  ]) {
+    const result = await f.command({ action: 'search_customer', query })
+    assert.equal((result.data as Row[])[0]?.id, 'phone-customer', query)
+    await f.command({ action: 'set_bill_customer', query })
+    assert.equal(f.context.draft?.data.customer, 'phone-customer')
+  }
+  f.memory.records.customers.push({
+    id: 'ambiguous',
+    name: 'Ramesh',
+    phone: '+919876543210',
+    shop: 'shop-one',
+  })
+  const before = structuredClone(f.context.draft)
+  const ambiguous = await f.command({ action: 'set_bill_customer', query: '9876543210' })
+  assert.match(ambiguous.response, /एक से अधिक/)
+  assert.deepEqual(f.context.draft, before)
+})
+
+test('catalog SKU and barcode prepare bill and Hindi stock drafts with converted rates', async () => {
+  const f = fixture()
+  f.memory.records.products.push({
+    id: 'sugar',
+    name: 'Sugar',
+    sku: 'SUG-1',
+    barcode: '890123',
+    unit: 'kg',
+    salePrice: 50,
+    active: true,
+    shop: 'shop-one',
+  })
+  await f.command({
+    action: 'draft_bill',
+    items: [{ name: 'SUG-1', quantity: 'आधा किलो', unit: 'kg' }],
+  })
+  assert.equal((f.context.draft!.data.items as Row[])[0].product, 'sugar')
+  await f.command({
+    action: 'update_bill_item',
+    query: 'Sugar',
+    items: [{ name: 'Sugar', unit: 'g', unitPrice: 0.06 }],
+  })
+  assert.equal((f.context.draft!.data.items as Row[])[0].unitPrice, 60)
+  assert.match((await f.command({ action: 'get_bill_total' })).response, /30/)
+  await f.command({ action: 'cancel_draft' })
+  await f.command({
+    action: 'draft_stock',
+    direction: 'remove',
+    items: [{ name: '890123', quantity: 'डेढ़ किलो', unit: 'kg' }],
+  })
+  assert.equal(f.context.draft!.data.quantity, -1.5)
+  assert.equal(f.context.draft!.data.product, 'sugar')
+  assert.equal(f.memory.records['inventory-movements'].length, 0)
+})
+
+test('confirmation replay retains a restored bill and a newer state version', async () => {
+  const f = fixture()
+  await f.command({ action: 'open_create_bill' })
+  await f.command({
+    action: 'draft_customer',
+    fields: { name: 'New customer', phone: '9876543210' },
+  })
+  const revision = f.context.draft!.revision
+  const saved = await f.save()
+  const replayed = await confirmDraft(user, f.memory.row.id, revision, 'हाँ', undefined, f.store)
+  assert(replayed.replayed)
+  assert.deepEqual(replayed.draft, saved.draft)
+  assert.equal(replayed.turnVersion, saved.turnVersion)
+  assert(replayed.contextRevision > revision)
+  assert.equal(replayed.draft?.data.customer, saved.recordId)
+  assert.equal(f.memory.records.customers.length, 1)
+})
+
+test('local Agora turns reject changed content and evicted replays without applying twice', async () => {
+  const { conversationTurn } = await import('../src/lib/voice/conversation')
+  const f = fixture()
+  f.memory.row.config.engine = 'agora'
+  f.memory.row.config.localToolFallback = true
+  f.memory.row.transport = 'agora'
+  const firstId = randomUUID()
+  const understand = async () => commandSchema.parse({ action: 'open_create_bill' })
+  const turn = (turnId: string, text = 'bill banao') =>
+    conversationTurn(user, { sessionId: f.memory.row.id, turnId, text }, f.store, understand)
+  const first = await turn(firstId)
+  const repeated = await turn(firstId)
+  assert.equal((repeated as any).replayed, true)
+  assert.deepEqual((first as any).draft, (repeated as any).draft)
+  await assert.rejects(turn(firstId, 'different'), (e: any) => e.code === 'TURN_REQUEST_CHANGED')
+  for (let i = 0; i < 7; i++) await turn(randomUUID())
+  const before = structuredClone(f.memory.row.context)
+  await assert.rejects(turn(firstId), (e: any) => e.code === 'TURN_REPLAY_EXPIRED')
+  assert.deepEqual(f.memory.row.context, before)
+})
+
+test('confirmation form edits cannot save a bill against an unresolved named customer', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    customerName: 'Missing customer',
+    items: [{ name: 'Custom service', quantity: 1, unit: 'piece', unitPrice: 10 }],
+  })
+  await saveConversation(f.store, f.memory.row, f.context)
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, f.context.draft!.revision, 'हाँ', {}, f.store),
+    (error: any) => error.code === 'CUSTOMER_NOT_FOUND',
+  )
+  assert.equal(f.memory.records.bills.length, 0)
+  assert.equal(f.memory.actions.length, 0)
+})
+
+test('oversized multi-turn bill additions preserve the current bounded draft', async () => {
+  const f = fixture()
+  f.context.draft = {
+    resource: 'bills',
+    revision: 1,
+    summary: 'Reviewed lines',
+    missing: [],
+    data: {
+      items: Array.from({ length: 300 }, () => ({
+        name: 'Bag',
+        quantity: 1,
+        unit: 'piece',
+        unitPrice: 1,
+      })),
+    },
+  }
+  f.context.revision = 1
+  const before = structuredClone(f.context.draft)
+  const result = await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Extra bag', quantity: 1, unit: 'piece', unitPrice: 1 }],
+  })
+  assert.match(result.response, /300/)
+  assert.deepEqual(f.context.draft, before)
+  assert.equal(f.context.revision, 1)
+})
+
+test('every managed command has a structured handler and prepares changes without business writes', async () => {
+  const items = [{ name: 'Sugar', quantity: 1, unit: 'kg', unitPrice: 50 }]
+  const inputs: Record<string, Record<string, unknown>> = {
+    chat: { response: 'जी' },
+    open_create_bill: {},
+    open_billing_module: {},
+    open_bill_history: {},
+    draft_bill: { items },
+    add_bill_items: { items },
+    add_custom_item: {
+      customApproved: true,
+      items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 1 }],
+    },
+    remove_bill_item: { query: 'Sugar' },
+    update_bill_item: { query: 'Sugar', items },
+    set_bill_customer: { query: 'Ramesh' },
+    apply_bill_discount: { amount: 5 },
+    remove_bill_discount: {},
+    get_bill_total: {},
+    get_bill_summary: {},
+    clear_bill: {},
+    draft_expense: { query: 'Delivery', amount: 10 },
+    draft_payment: { customerName: 'Ramesh', amount: 10 },
+    draft_stock: { items },
+    search_customer: { query: 'Ramesh' },
+    search_product: { query: 'Sugar' },
+    stock: { query: 'Sugar' },
+    dues: { query: 'Ramesh' },
+    report: {},
+    low_stock: {},
+    navigate: { screen: 'stock' },
+    insights: {},
+    draft_customer: { fields: { name: 'New', phone: '9876543210' } },
+    draft_product: { fields: { name: 'Rice', sku: 'RICE', salePrice: 60 } },
+    edit_record: { resource: 'products', query: 'Sugar', fields: { salePrice: 55 } },
+    update_draft: { fields: { notes: 'Reviewed note' } },
+    request_save: {},
+    cancel_draft: {},
+    cancel_bill: { query: 'DKN-MATRIX' },
+    send_bill_whatsapp: { query: 'DKN-MATRIX' },
+  }
+  assert.deepEqual(Object.keys(inputs).sort(), [...commandSchema.shape.action.options].sort())
+  for (const [action, values] of Object.entries(inputs)) {
+    const f = fixture()
+    f.memory.records.products.push({
+      id: 'sugar',
+      name: 'Sugar',
+      sku: 'SUG',
+      barcode: '890',
+      unit: 'kg',
+      salePrice: 50,
+      stock: 10,
+      active: true,
+      shop: 'shop-one',
+      updatedAt: '2026-11-01T00:00:00.000Z',
+    })
+    f.memory.records.customers.push({
+      id: 'ramesh',
+      name: 'Ramesh',
+      phone: '+919876543210',
+      shop: 'shop-one',
+    })
+    f.memory.records.bills.push({
+      id: 'bill',
+      invoiceNumber: 'DKN-MATRIX',
+      paymentStatus: 'due',
+      items,
+      total: 50,
+      shop: 'shop-one',
+      updatedAt: '2026-11-01T00:00:00.000Z',
+    })
+    f.store.customerOutstanding = async () => [
+      { id: 'ramesh', name: 'Ramesh', phone: '+919876543210', balance: 50 },
+    ]
+    f.store.businessInsights = async () =>
+      ({
+        sales: 50,
+        billCount: 1,
+        collections: 0,
+        expenses: 0,
+        dues: 50,
+        averageBill: 50,
+        salesLessExpenses: 50,
+        lowStock: [],
+        lowStockCount: 0,
+        topProducts: [],
+        productSales: [],
+        customerBalances: [],
+      }) as any
+    if (
+      [
+        'remove_bill_item',
+        'update_bill_item',
+        'set_bill_customer',
+        'apply_bill_discount',
+        'remove_bill_discount',
+        'get_bill_total',
+        'get_bill_summary',
+        'clear_bill',
+        'update_draft',
+        'request_save',
+        'cancel_draft',
+      ].includes(action)
+    )
+      await f.command({ action: 'draft_bill', items })
+    const before = structuredClone(f.memory.records)
+    const result = await f.command({ action, ...values })
+    assert.equal(typeof result.response, 'string', action)
+    assert(result.response.length > 0, action)
+    assert.deepEqual(
+      f.memory.records,
+      before,
+      `${action} must never directly write business records`,
+    )
+    assert.equal(f.memory.actions.length, 0, action)
+  }
+})
+
+test('a callback executing against a displayed draft blocks confirmation until its result can be reviewed', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'draft_customer',
+    fields: { name: 'Reviewed customer', phone: '9876543210' },
+  })
+  f.memory.row.config.toolActivity = { toolCallId: 'in-flight', startedAt: Date.now() }
+  const revision = f.context.draft!.revision
+  await assert.rejects(f.save(), (error: any) => error.code === 'TOOL_EXECUTING')
+  assert.equal(f.memory.records.customers.length, 0)
+  assert.equal(f.memory.actions.length, 0)
+  delete f.memory.row.config.toolActivity
+  const saved = await confirmDraft(user, f.memory.row.id, revision, 'हाँ', undefined, f.store)
+  assert(saved.saved)
+  assert.equal(f.memory.records.customers.length, 1)
 })

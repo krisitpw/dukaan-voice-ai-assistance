@@ -252,6 +252,7 @@ export async function connectRTC(
         await mic?.setMuted(value)
         isMuted = value
         remote?.setVolume(value ? 0 : 100)
+        if (!value) remote?.play()
       },
       stopPlayback: () => remote?.setVolume(0),
       speak: async (text) => {

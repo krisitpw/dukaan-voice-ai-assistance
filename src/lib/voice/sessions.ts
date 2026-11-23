@@ -27,12 +27,14 @@ import {
   loadSession,
   findActiveVoiceSession,
   readConversation,
+  conversationView,
   saveConversation,
   shopOf,
   type VoiceUser,
   type VoiceSession,
 } from './repository'
 import { resolveToolOrigin, verifyPublicToolOrigin } from './tool-origin'
+import { correlatePerformance } from '../performance'
 export async function startVoiceSession(user: VoiceUser, input: unknown) {
   const submitted = startSessionSchema.parse(input)
   const diagnostics = { requestId: submitted.requestId }
@@ -199,6 +201,7 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
     }
     return row
   })
+  correlatePerformance({ sessionId: row.id, action: 'start' })
   if (row.id !== id) {
     if (
       new Date(row.expiresAt).getTime() <= Date.now() ||
@@ -389,7 +392,7 @@ export async function resumeVoiceSession(
   const context = readConversation(row)
   return {
     ...(await sessionClient(user, row)),
-    draft: context.draft || null,
+    ...conversationView(context),
     language: row.config.language || user.language || 'hi',
     lastResponse:
       [...context.history]
@@ -529,11 +532,12 @@ export async function stopVoiceSession(
   })
   return { ok: true, status: 'stopped' }
 }
-export async function voiceSessionStatus(user: VoiceUser, id: string) {
+export async function voiceSessionStatus(user: VoiceUser, id: string, checkRemote = true) {
+  correlatePerformance({ sessionId: id, action: 'status' })
   const row = await loadSession(user, id, undefined, false, true)
   let remoteStatus: string | undefined
   let remoteFailure: string | undefined
-  if (row.remoteId && row.status !== 'stopped') {
+  if (checkRemote && row.remoteId && row.status !== 'stopped') {
     const { client } = await agoraClient()
     const remote = await agoraCall(() =>
       client.v3.sessions.get({ agentSessionId: row.remoteId! }, requestOptions),
@@ -559,8 +563,13 @@ export async function voiceSessionStatus(user: VoiceUser, id: string) {
     mode: row.mode,
     transport: row.transport,
     expiresAt: new Date(row.expiresAt).toISOString(),
-    draft: context.draft || null,
+    ...conversationView(context),
     expired: new Date(row.expiresAt).getTime() < Date.now(),
+    toolExecuting: Boolean(
+      row.status === 'active' &&
+      row.config.toolActivity &&
+      Date.now() - Number(row.config.toolActivity.startedAt) < 25000,
+    ),
     navigation: context.navigation || null,
     lastResponse:
       [...context.history]

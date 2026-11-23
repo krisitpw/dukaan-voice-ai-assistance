@@ -6,6 +6,7 @@ import {
   readConversation,
   saveConversation,
   shopOf,
+  conversationView,
 } from '@/lib/voice/repository'
 import { ApiError } from '@/lib/api-error'
 import { assertSameOrigin, privateJSON } from '@/lib/voice/http'
@@ -20,7 +21,7 @@ export async function DELETE(request: Request) {
       .object({ sessionId: z.uuid(), revision: z.number().int().positive() })
       .strict()
       .parse(await readJson(request))
-    await (
+    const result = await (
       await getStore()
     ).withShopLock(shopOf(user), async (store) => {
       const session = await loadConversationSession(user, body.sessionId, store, true, true)
@@ -35,8 +36,9 @@ export async function DELETE(request: Request) {
       conversation.revision++
       conversation.turnVersion = (conversation.turnVersion || 0) + 1
       await saveConversation(store, session, conversation)
+      return conversationView(conversation)
     })
-    return privateJSON({ ok: true, message: 'ड्राफ्ट रद्द कर दिया। कोई रिकॉर्ड नहीं बदला।' })
+    return privateJSON({ ok: true, ...result, message: 'ड्राफ्ट रद्द कर दिया। कोई रिकॉर्ड नहीं बदला।' })
   } catch (error) {
     return errorResponse(error)
   }

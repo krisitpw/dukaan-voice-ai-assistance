@@ -5,7 +5,28 @@ export type ToolOriginMode = { mode: 'local' } | { mode: 'remote'; origin: strin
 
 function isLoopback(hostname: string) {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  return host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1'
+  return (
+    host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1'
+  )
+}
+function isPrivateHost(hostname: string) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (isLoopback(host) || host.endsWith('.local') || !host.includes('.')) return true
+  const parts = host.split('.').map(Number)
+  if (parts.length === 4 && parts.every(Number.isInteger)) {
+    const [a, b] = parts
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    )
+  }
+  return host.includes(':') // Literal IPv6 origins need a public DNS name for the callback.
 }
 
 export function resolveToolOrigin(env: NodeJS.ProcessEnv = process.env): ToolOriginMode {
@@ -29,7 +50,7 @@ export function resolveToolOrigin(env: NodeJS.ProcessEnv = process.env): ToolOri
 
   if (
     url.protocol !== 'https:' ||
-    isLoopback(url.hostname) ||
+    isPrivateHost(url.hostname) ||
     url.username ||
     url.password ||
     url.pathname !== '/' ||
@@ -52,7 +73,10 @@ export async function verifyPublicToolOrigin(origin: string) {
       redirect: 'error',
       signal: AbortSignal.timeout(4000),
     })
-    if (response.ok) return
+    if (response.ok && response.headers.get('content-type')?.includes('application/json')) {
+      const body = await response.json()
+      if (body?.ok === true && body?.service === 'dukaan-voice-tools') return
+    }
   } catch {
     // The message below intentionally avoids exposing upstream response bodies.
   }

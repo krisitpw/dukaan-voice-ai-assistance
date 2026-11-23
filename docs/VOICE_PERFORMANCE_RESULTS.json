@@ -1,10 +1,20 @@
 {
   "disposable": true,
   "fixtureBills": 150,
-  "samples": 5,
+  "samples": 20,
   "baseline": "audited legacy row-read and per-invoice hydration query pattern",
-  "legacyMedianMs": 23.93,
-  "aggregateMedianMs": 1.24,
+  "legacyMedianMs": 28.07,
+  "aggregateMedianMs": 1.21,
+  "legacyP95Ms": 42.15,
+  "aggregateP95Ms": 3.06,
+  "lookupPlan": [
+    {
+      "type": "ref",
+      "key": "products_shop_name",
+      "possibleKeys": "shop_sku,shop_created,products_shop_name,products_shop_barcode",
+      "rows": "1"
+    }
+  ],
   "legacyQueries": 152,
   "aggregateQueries": 4,
   "providerLatencyMeasured": false

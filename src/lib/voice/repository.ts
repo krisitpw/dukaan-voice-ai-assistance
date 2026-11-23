@@ -5,6 +5,7 @@ import { getStore, MySQLStore } from '../mysql/store'
 import { getPool } from '../mysql/database'
 import { encryptCredential, decryptCredential } from '../provider-credentials'
 import { ApiError } from '../api-error'
+import { correlatePerformance, timed } from '../performance'
 import type { requireAppUser } from '../app-auth'
 import type { VoiceSettings } from './catalog'
 import type { VoiceNavigation } from './navigation'
@@ -31,6 +32,9 @@ export type Conversation = {
   llmUsageId?: string
   usageId?: string
   processed?: Record<string, unknown>
+  processedIds?: Record<string, string>
+  deliveryReview?: { requestId: string; billId: string }
+  confirmationRequested?: boolean
   agoraToolIds?: string[]
   agoraTools?: Record<string, { hash: string; result: Record<string, unknown> }>
   navigation?: VoiceNavigation | 'bills'
@@ -54,6 +58,7 @@ export type VoiceSession = {
     appId?: string
     language?: 'hi' | 'hinglish' | 'en'
     localToolFallback?: boolean
+    toolActivity?: { toolCallId: string; startedAt: number }
   }
   channel: string
   clientUid: string
@@ -69,9 +74,11 @@ export const unpack = (value: unknown): any =>
   typeof value === 'string' ? JSON.parse(value) : value
 export async function findActiveVoiceSession(user: VoiceUser, store?: MySQLStore) {
   const db = store?.getTransactionConnection() || getPool()
-  const [rows] = await db.query<any[]>(
-    "SELECT id FROM dukaan_voice_sessions WHERE shop=? AND userId=? AND expiresAt>UTC_TIMESTAMP(3) AND status IN ('starting','active','STARTING','RUNNING') ORDER BY createdAt DESC LIMIT 1",
-    [shopOf(user), user.id],
+  const [rows] = await timed('db', () =>
+    db.query<any[]>(
+      "SELECT id FROM dukaan_voice_sessions WHERE shop=? AND userId=? AND expiresAt>UTC_TIMESTAMP(3) AND status IN ('starting','active','STARTING','RUNNING') ORDER BY createdAt DESC LIMIT 1",
+      [shopOf(user), user.id],
+    ),
   )
   if (!rows[0]) return null
   const row = await loadSession(user, rows[0].id, store, false, true)
@@ -112,9 +119,11 @@ export async function loadConversationSession(
   allowExpired = false,
 ): Promise<ConversationSession> {
   const db = store?.getTransactionConnection() || getPool()
-  const [rows] = await db.query<any[]>(
-    `SELECT * FROM dukaan_voice_sessions WHERE id=? AND shop=? AND userId=? ${lock ? 'FOR UPDATE' : ''}`,
-    [id, shopOf(user), user.id],
+  const [rows] = await timed('db', () =>
+    db.query<any[]>(
+      `SELECT * FROM dukaan_voice_sessions WHERE id=? AND shop=? AND userId=? ${lock ? 'FOR UPDATE' : ''}`,
+      [id, shopOf(user), user.id],
+    ),
   )
   if (!rows[0]) throw new ApiError(404, 'SESSION_NOT_FOUND', 'Voice session not found.')
   const row = rows[0]
@@ -133,6 +142,23 @@ export function readConversation(row: ConversationSession): Conversation {
     ? JSON.parse(decryptCredential('agora', `voice-context:${row.id}`, unpack(row.context)))
     : { history: [], revision: 0 }
   return { ...context, mode: row.mode }
+}
+/** Authoritative state accompanying every turn, poll, save and replay. */
+export function conversationView(context: Conversation) {
+  return {
+    draft: context.draft || null,
+    contextRevision: context.revision,
+    turnVersion: context.turnVersion || 0,
+    navigation: context.navigation || null,
+    deliveryReview: context.deliveryReview || null,
+    confirmationRequested: context.confirmationRequested === true && Boolean(context.draft),
+    lastConfirmed: context.lastSaved || null,
+    lastResponse:
+      [...context.history]
+        .reverse()
+        .find((m) => m.role === 'assistant' && !m.content.startsWith('Backend confirmed'))
+        ?.content || null,
+  }
 }
 export async function saveConversation(
   store: MySQLStore,
@@ -178,6 +204,7 @@ export async function confirmDraft(
   edits?: unknown,
   base?: MySQLStore,
 ) {
+  correlatePerformance({ sessionId, draftRevision: revision, action: 'confirm' })
   return withConversation(
     user,
     sessionId,
@@ -196,8 +223,33 @@ export async function confirmDraft(
         'SELECT resource,recordId FROM dukaan_voice_actions WHERE sessionId=? AND revision=?',
         [row.id, revision],
       )
-      if (previous[0]) return { ok: true, saved: true, replayed: true, ...previous[0] }
+      if (previous[0]) {
+        const saved = previous[0]
+        const doc = await store.findByID({
+          collection: saved.resource,
+          id: saved.recordId,
+          user,
+          overrideAccess: false,
+          depth: 0,
+        } as never)
+        return {
+          ok: true,
+          saved: true,
+          replayed: true,
+          ...saved,
+          ...conversationView(context),
+          ...(saved.resource === 'bills'
+            ? { invoiceNumber: (doc as any).invoiceNumber, total: Number((doc as any).total || 0) }
+            : {}),
+        }
+      }
       const draft = context.draft
+      if (row.config.toolActivity && Date.now() - Number(row.config.toolActivity.startedAt) < 25000)
+        throw new ApiError(
+          409,
+          'TOOL_EXECUTING',
+          'The previous voice command is still executing. Review the updated draft before confirming.',
+        )
       if (!draft || draft.revision !== revision)
         throw new ApiError(409, 'DRAFT_CHANGED', 'The draft changed. Review the latest details.')
       if (edits !== undefined) {
@@ -208,8 +260,7 @@ export async function confirmDraft(
       if (draft.resource === 'bills' && draft.data.customerName && !draft.data.customer) {
         const result = await store.find({
           collection: 'customers',
-          limit: 20,
-          pagination: false,
+          limit: 2,
           depth: 0,
           user,
           overrideAccess: false,
@@ -222,6 +273,12 @@ export async function confirmDraft(
             'Choose the correct matching customer in the bill form, or clear the customer name to use a walk-in customer.',
           )
         if (result.docs.length === 1) draft.data.customer = result.docs[0].id
+        if (!result.docs.length)
+          throw new ApiError(
+            422,
+            'CUSTOMER_NOT_FOUND',
+            'The named customer was not found. Select an existing customer or explicitly choose walk-in before saving.',
+          )
       }
       draft.data = applyDraftEdits(draft, {})
       if (['update', 'replace_bill', 'cancel_bill'].includes(draft.operation || '')) {
@@ -329,6 +386,8 @@ export async function confirmDraft(
                 : messages[draft.resource],
       }
       context.turnVersion = (context.turnVersion || 0) + 1
+      context.revision++
+      context.confirmationRequested = false
       context.draft = undefined
       if (draft.resource === 'customers' && context.suspendedBill) {
         context.draft = {
@@ -352,9 +411,10 @@ export async function confirmDraft(
         recordId: doc.id,
         replayed: false,
         message: context.lastSaved.message,
-        draft: context.draft || null,
+        ...conversationView(context),
         ...(draft.resource === 'bills'
           ? {
+              invoiceNumber: (doc as unknown as Record<string, unknown>).invoiceNumber,
               total: Number((doc as unknown as Record<string, unknown>).total || 0),
               customerName: String(draft.data.customerName || ''),
             }

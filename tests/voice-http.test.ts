@@ -432,6 +432,41 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       ],
     })
     const signature = 'sha256=' + createHmac('sha256', webhookSecret).update(raw).digest('hex')
+    const failedRaw = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                metadata: { phone_number_id: '1234567890' },
+                statuses: [{ id: messageId, status: 'failed', errors: [{ code: 131047 }] }],
+              },
+            },
+          ],
+        },
+      ],
+    })
+    async function signedWebhook(body: string) {
+      return httpFetch(base + '/app-api/whatsapp/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-hub-signature-256':
+            'sha256=' + createHmac('sha256', webhookSecret).update(body).digest('hex'),
+        },
+        body,
+      })
+    }
+    assert.equal((await signedWebhook(failedRaw)).status, 200)
+    const failedStatus = await request(
+      '/app-api/whatsapp/invoice?id=' + preview.data.deliveryId,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(failedStatus.data.status, 'failed')
+    assert.equal(failedStatus.data.errorCode, '131047')
+    checks++
     const webhook = await httpFetch(base + '/app-api/whatsapp/webhook', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signature },
@@ -445,6 +480,17 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       first.cookie,
     )
     assert.equal(status.data.status, 'delivered')
+    assert.equal(status.data.errorCode, null)
+    // A late retry of an older failed/sent receipt cannot regress delivered.
+    assert.equal((await signedWebhook(failedRaw)).status, 200)
+    const nonRegressed = await request(
+      '/app-api/whatsapp/invoice?id=' + preview.data.deliveryId,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(nonRegressed.data.status, 'delivered')
+    assert.equal(nonRegressed.data.errorCode, null)
+    checks++
     checks++
     const badWebhook = await httpFetch(base + '/app-api/whatsapp/webhook', {
       method: 'POST',
@@ -490,6 +536,40 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       overrideAccess: false,
       data: { whatsappOptIn: true },
     })
+    const rejected = await request(
+      '/app-api/whatsapp/invoice',
+      { billId: bill.id, requestId: randomUUID() },
+      first.cookie,
+    )
+    globalThis.fetch = async (input) =>
+      String(input).endsWith('/media')
+        ? Response.json({ id: 'mock-media' })
+        : Response.json(
+            { error: { code: 131047, message: 'private-provider-text' } },
+            { status: 400 },
+          )
+    try {
+      await assert.rejects(
+        confirmInvoiceDelivery(user, {
+          deliveryId: rejected.data.deliveryId,
+          confirmation: 'send invoice',
+        }),
+        (error: any) =>
+          error.code === 'DELIVERY_FAILED' &&
+          error.details?.metaCode === '131047' &&
+          !error.message.includes('private-provider-text'),
+      )
+    } finally {
+      globalThis.fetch = httpFetch
+    }
+    const rejectionStatus = await request(
+      '/app-api/whatsapp/invoice?id=' + rejected.data.deliveryId,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(rejectionStatus.data.status, 'failed')
+    assert.equal(rejectionStatus.data.errorCode, '131047')
+    checks++
     const uncertain = await request(
       '/app-api/whatsapp/invoice',
       { billId: bill.id, requestId: randomUUID() },
@@ -664,7 +744,8 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     const legacySamples: number[] = [],
       aggregateSamples: number[] = []
     let legacyRows = 0
-    for (let i = 0; i < 5; i++) {
+    const sampleCount = 20
+    for (let i = 0; i < sampleCount; i++) {
       const before = performance.now()
       const [bills] = await getPool().query<any[]>(
         "SELECT * FROM dukaan_bills WHERE shop=? AND createdAt>=? AND createdAt<=? AND paymentStatus<>'cancelled'",
@@ -694,17 +775,32 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     assert.equal(insight.collections, 0)
     assert.equal(insight.topProducts[0].sales, 150)
     checks++
-    const median = (samples: number[]) => Number([...samples].sort((a, b) => a - b)[2].toFixed(2))
+    const percentile = (samples: number[], quantile: number) =>
+      Number(
+        [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * quantile) - 1].toFixed(2),
+      )
+    const [lookupPlan] = await getPool().query<any[]>(
+      'EXPLAIN SELECT id FROM dukaan_products WHERE shop=? AND name=? LIMIT 100',
+      [owner.shop, 'Sugar'],
+    )
     await writeFile(
       'docs/VOICE_PERFORMANCE_RESULTS.json',
       JSON.stringify(
         {
           disposable: true,
           fixtureBills: legacyRows,
-          samples: 5,
+          samples: sampleCount,
           baseline: 'audited legacy row-read and per-invoice hydration query pattern',
-          legacyMedianMs: median(legacySamples),
-          aggregateMedianMs: median(aggregateSamples),
+          legacyMedianMs: percentile(legacySamples, 0.5),
+          aggregateMedianMs: percentile(aggregateSamples, 0.5),
+          legacyP95Ms: percentile(legacySamples, 0.95),
+          aggregateP95Ms: percentile(aggregateSamples, 0.95),
+          lookupPlan: lookupPlan.map((row) => ({
+            type: row.type,
+            key: row.key,
+            possibleKeys: row.possible_keys,
+            rows: row.rows,
+          })),
           legacyQueries: legacyRows + 2,
           aggregateQueries: 4,
           providerLatencyMeasured: false,

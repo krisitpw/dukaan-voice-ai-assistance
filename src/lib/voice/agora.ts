@@ -9,6 +9,7 @@ import {
 } from 'agora-agents'
 import { resolveCredential, credentialStatus } from '../provider-credentials'
 import { ApiError } from '../api-error'
+import { timed } from '../performance'
 import { validateAgoraProjectCredentials } from '../integration-validation'
 import { getPool } from '../mysql/database'
 import type { VoiceSettings } from './catalog'
@@ -139,7 +140,7 @@ export async function agoraCall<T>(
   context?: AgoraDiagnosticContext,
 ): Promise<T> {
   try {
-    return await run()
+    return await timed('provider', run)
   } catch (error) {
     if (error instanceof ApiError) throw error
     // SDK errors may carry upstream bodies and request headers. Never return them.

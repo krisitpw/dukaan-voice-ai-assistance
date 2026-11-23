@@ -2,7 +2,11 @@ import { z } from 'zod'
 import { errorResponse, readJson, requireAppUser } from '@/lib/app-auth'
 import { confirmDraft } from '@/lib/voice/repository'
 import { assertSameOrigin, privateJSON } from '@/lib/voice/http'
+import { instrumentRoute } from '@/lib/performance'
 export async function POST(request: Request) {
+  return instrumentRoute('voice.confirm', handle)(request)
+}
+async function handle(request: Request) {
   try {
     assertSameOrigin(request)
     const user = await requireAppUser(),

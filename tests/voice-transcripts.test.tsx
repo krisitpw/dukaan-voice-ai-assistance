@@ -130,6 +130,7 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
     failures: string[] = []
   let received: Transcript[] = []
   let signaling!: FakeSignaling
+  let waitForMicrophone: (() => Promise<void>) | undefined
   class FakeSignaling extends EventEmitter {
     subscribed = false
     constructor(_appId: string, _uid: string, config: { logLevel: string; logUpload: boolean }) {
@@ -220,17 +221,20 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
       on() {},
       off() {},
       createClient: () => client,
-      createMicrophoneAudioTrack: async () => ({
-        stop() {
-          calls.push('mic-stop')
-        },
-        close() {
-          calls.push('mic-close')
-        },
-        async setMuted(value: boolean) {
-          calls.push('mic-muted:' + value)
-        },
-      }),
+      createMicrophoneAudioTrack: async () => {
+        await waitForMicrophone?.()
+        return {
+          stop() {
+            calls.push('mic-stop')
+          },
+          close() {
+            calls.push('mic-close')
+          },
+          async setMuted(value: boolean) {
+            calls.push('mic-muted:' + value)
+          },
+        }
+      },
     },
   })
   t.mock.module('agora-rtm', { defaultExport: { RTM: FakeSignaling } })
@@ -283,4 +287,44 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
   }
   assert(calls.includes('mic-close'))
   assert(calls.indexOf('unsubscribe') < calls.indexOf('logout'))
+  // Reconnect cancelled while browser microphone permission is still pending.
+  let enter!: () => void, release!: () => void
+  const entered = new Promise<void>((resolve) => {
+      enter = resolve
+    }),
+    released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+  waitForMicrophone = async () => {
+    enter()
+    await released
+  }
+  const abort = new AbortController()
+  const published = calls.filter((call) => call === 'publish').length
+  const closed = calls.filter((call) => call === 'mic-close').length
+  const reconnect = connectRTC(
+    session,
+    {
+      state() {},
+      agent() {},
+      microphone() {},
+      audio() {},
+      speaking() {},
+      interrupted() {},
+      metrics() {},
+      reconnecting() {},
+      error() {},
+      transcripts() {},
+      renew: async () => session,
+    },
+    abort.signal,
+  )
+  await entered
+  abort.abort()
+  release()
+  await assert.rejects(reconnect, (error: any) => error.name === 'AbortError')
+  assert.equal(calls.filter((call) => call === 'publish').length, published)
+  assert.equal(calls.filter((call) => call === 'mic-close').length, closed + 1)
+  assert.equal(client.listenerCount('connection-state-change'), 0)
+  assert.equal(signaling.listenerCount('linkState'), 0)
 })

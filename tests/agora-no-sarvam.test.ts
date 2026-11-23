@@ -9,7 +9,7 @@ import { writeFile } from 'node:fs/promises'
 import { getPool } from '../src/lib/mysql/database'
 import { getStore } from '../src/lib/mysql/store'
 import { saveProviderCredentials } from '../src/lib/provider-credentials'
-import { startVoiceSession, stopVoiceSession } from '../src/lib/voice/sessions'
+import { startVoiceSession, stopVoiceSession, voiceSessionStatus } from '../src/lib/voice/sessions'
 import { loadSession, readConversation, shopOf, type VoiceUser } from '../src/lib/voice/repository'
 import { executeAgoraTool } from '../src/lib/voice/agora-tool'
 import { voicePeriodRange } from '../src/lib/shop-utils'
@@ -130,7 +130,7 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
       assert(!url.hostname.includes('sarvam'), 'No Sarvam request may leave an Agora session')
       if (url.origin === process.env.APP_PUBLIC_URL) {
         assert(url.pathname.endsWith('/tools/health'))
-        return Response.json({ ok: true })
+        return Response.json({ ok: true, service: 'dukaan-voice-tools' })
       }
       assert(
         ['preview.ai.agora.io', 'api.agora.io'].includes(url.hostname),
@@ -189,6 +189,9 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     assert.equal(tool.server.body.arguments, '{{args.command}}')
     checks++
     const latencies: number[] = []
+    const saveLatencies: number[] = [],
+      databaseLatencies: number[] = [],
+      refreshLatencies: number[] = []
     const mismatchedResume = await realFetch(base + '/app-api/voice/session/resume', {
       method: 'POST',
       headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
@@ -212,11 +215,15 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
       assert.equal(response.status, 200, JSON.stringify(result))
       assert(response.headers.get('Server-Timing')?.includes('db;dur='))
       latencies.push(performance.now() - began)
+      databaseLatencies.push(
+        Number(response.headers.get('Server-Timing')?.match(/db;dur=([\d.]+)/)?.[1] || 0),
+      )
       revision = result.contextRevision
       checks++
       return result
     }
     async function confirm(draft: any) {
+      const began = performance.now()
       const response = await realFetch(base + '/app-api/voice/conversation/confirm', {
         method: 'POST',
         headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
@@ -229,9 +236,76 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
       const result = await response.json()
       assert.equal(response.status, 200, JSON.stringify(result))
       assert(result.recordId)
+      saveLatencies.push(performance.now() - began)
+      revision = result.contextRevision
       checks++
       return result
     }
+    const unauthenticated = await realFetch(base + `/app-api/voice/tools/${session.sessionId}`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer invalid', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        arguments: { action: 'chat' },
+        toolCallId: randomUUID(),
+        draftRevision: 0,
+      }),
+    })
+    assert.equal(unauthenticated.status, 401)
+    const invalidArguments = await realFetch(base + `/app-api/voice/tools/${session.sessionId}`, {
+      method: 'POST',
+      headers: {
+        Authorization: tool.server.headers.Authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        arguments: { action: 'confirm' },
+        toolCallId: randomUUID(),
+        draftRevision: 0,
+      }),
+    })
+    assert.equal(invalidArguments.status, 422)
+    checks += 2
+    // Hold the shop lock so a real HTTP tool request remains in flight long enough
+    // to observe its execution state, without a provider or synthetic UI event.
+    const blocker = await db.getConnection()
+    await blocker.beginTransaction()
+    await blocker.query('SELECT id FROM dukaan_shops WHERE id=? FOR UPDATE', [shopOf(user)])
+    const executing = realFetch(base + `/app-api/voice/tools/${session.sessionId}`, {
+      method: 'POST',
+      headers: {
+        Authorization: tool.server.headers.Authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        arguments: { action: 'get_bill_total' },
+        toolCallId: randomUUID(),
+        draftRevision: 0,
+      }),
+    })
+    try {
+      let observed = false
+      for (let attempt = 0; attempt < 50 && !observed; attempt++) {
+        const state = await realFetch(
+          base + `/app-api/voice/session/status?sessionId=${session.sessionId}&remote=0`,
+          { headers: { Cookie: cookie } },
+        )
+        assert.equal(state.status, 200)
+        observed = (await state.json()).toolExecuting === true
+        if (!observed) await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      assert(observed, 'An in-flight callback must be visible as Tool executing')
+    } finally {
+      await blocker.rollback()
+      blocker.release()
+      const completed = await executing
+      assert.equal(completed.status, 200, await completed.clone().text())
+    }
+    const settled = await realFetch(
+      base + `/app-api/voice/session/status?sessionId=${session.sessionId}&remote=0`,
+      { headers: { Cookie: cookie } },
+    )
+    assert.equal((await settled.json()).toolExecuting, false)
+    checks++
     const customer = await command({
       action: 'draft_customer',
       fields: { name: 'Agora Ramesh', phone: '+919000000091' },
@@ -315,6 +389,50 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     assert.equal(duplicate.replayed, true)
     assert.equal(duplicate.draft.data.items.length, 1)
     assert.equal(duplicate.contextRevision, draft.contextRevision)
+    await assert.rejects(
+      executeAgoraTool(
+        user,
+        session.sessionId,
+        {
+          arguments: { action: 'chat', response: 'changed' },
+          toolCallId: requestId,
+          draftRevision: before,
+        },
+        store,
+      ),
+      (error: any) => error.code === 'TOOL_REQUEST_CHANGED',
+    )
+    await assert.rejects(
+      executeAgoraTool(
+        user,
+        session.sessionId,
+        {
+          arguments: { action: 'clear_bill' },
+          toolCallId: randomUUID(),
+          draftRevision: before,
+        },
+        store,
+      ),
+      (error: any) => error.code === 'DRAFT_CHANGED',
+    )
+    for (const actor of [
+      { ...user, id: randomUUID() },
+      { ...user, shop: randomUUID() },
+    ])
+      await assert.rejects(
+        executeAgoraTool(
+          actor,
+          session.sessionId,
+          {
+            arguments: { action: 'get_bill_total' },
+            toolCallId: randomUUID(),
+            draftRevision: 0,
+          },
+          store,
+        ),
+        (error: any) => error.code === 'SESSION_NOT_FOUND' || error.code === 'INVALID_SHOP',
+      )
+    checks += 4
     checks++
     const edited = await command({
       action: 'update_bill_item',
@@ -352,6 +470,29 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
       depth: 0,
     })
     assert.equal(persisted.total, 75)
+    assert.equal(saved.invoiceNumber, persisted.invoiceNumber)
+    const replayedSave = await confirm(finalDraft)
+    assert.equal(replayedSave.recordId, saved.recordId)
+    assert.equal(replayedSave.invoiceNumber, persisted.invoiceNumber)
+    assert.equal(replayedSave.draft, null)
+    // Replaying an old tool call returns its original result with CURRENT authoritative state.
+    const replayAfterSave = await executeAgoraTool(
+      user,
+      session.sessionId,
+      {
+        arguments: {
+          action: 'draft_bill',
+          customerName: 'Agora Ramesh',
+          items: [{ name: 'Agora Sugar', quantity: 2, unit: 'kg', unitPrice: 50 }],
+        },
+        toolCallId: requestId,
+        draftRevision: before,
+      },
+      store,
+    )
+    assert.equal(replayAfterSave.draft, null)
+    assert.equal(replayAfterSave.contextRevision, saved.contextRevision)
+    checks += 3
     assert.equal(persisted.customer, customerId)
     const summary = await command({ action: 'get_bill_summary', query: 'last' })
     assert.equal(summary.data.customerName, 'Agora Ramesh')
@@ -437,6 +578,24 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     const delivery = await command({ action: 'send_bill_whatsapp', query: persisted.invoiceNumber })
     assert.equal(delivery.deliveryBillId, persisted.id)
     assert.equal(delivery.saved, false)
+    const deliveryContext = readConversation(await loadSession(user, session.sessionId))
+    assert.equal(deliveryContext.deliveryReview?.billId, persisted.id)
+    const deliveredState = await voiceSessionStatus(user, session.sessionId)
+    assert.equal(deliveredState.deliveryReview?.billId, persisted.id)
+    assert.equal(deliveredState.turnVersion, delivery.turnVersion)
+    for (let sample = 0; sample < 20; sample++) {
+      const refreshBegan = performance.now()
+      const browserState = await realFetch(
+        base + `/app-api/voice/session/status?sessionId=${session.sessionId}&remote=0`,
+        { headers: { Cookie: cookie } },
+      )
+      assert.equal(browserState.status, 200)
+      const browserStateBody = await browserState.json()
+      refreshLatencies.push(performance.now() - refreshBegan)
+      assert.equal(browserStateBody.deliveryReview.billId, persisted.id)
+      assert.equal(browserStateBody.turnVersion, delivery.turnVersion)
+    }
+    checks++
     checks++
     const nav = await command({ action: 'navigate', screen: 'stock' })
     assert.equal(nav.navigation.screen, 'stock')
@@ -518,6 +677,14 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     started = null
     checks++
     assert.equal(process.env.SARVAM_API_KEY, '')
+    const percentiles = (samples: number[]) => {
+      const sorted = [...samples].sort((a, b) => a - b)
+      return {
+        samples: samples.length,
+        p50Ms: Number(sorted[Math.ceil(sorted.length * 0.5) - 1].toFixed(2)),
+        p95Ms: Number(sorted[Math.ceil(sorted.length * 0.95) - 1].toFixed(2)),
+      }
+    }
     const result = {
       checks,
       externalRequestsMocked: true,
@@ -529,6 +696,21 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
         [...latencies].sort((a, b) => a - b)[Math.floor(latencies.length / 2)].toFixed(2),
       ),
       providerLatencyMeasured: false,
+      benchmark: {
+        scope:
+          'Local disposable MariaDB + dev HTTP; provider network mocked. Mixed command actions; no production latency claim.',
+        toolCallback: percentiles(latencies),
+        databasePerCallback: percentiles(databaseLatencies),
+        confirmation: percentiles(saveLatencies),
+        stateRefresh: percentiles(refreshLatencies),
+        sessionStartup: {
+          measured: false,
+          reason: 'Provider mocked; not a live startup benchmark',
+        },
+        rtcConnection: { measured: false },
+        firstTranscript: { measured: false },
+        firstAudio: { measured: false },
+      },
     }
     await writeFile('docs/AGORA_NO_SARVAM_RESULTS.json', JSON.stringify(result, null, 2) + '\n')
     console.log('AGORA_NO_SARVAM', JSON.stringify(result))

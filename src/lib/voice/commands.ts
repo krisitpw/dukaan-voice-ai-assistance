@@ -14,6 +14,7 @@ import {
 import { voiceScreens, type VoiceNavigation } from './navigation'
 import { extendedCommand } from './extended-commands'
 import { calculateBillAmounts } from '../bill-calculations'
+import { customerPhone, customerPhoneCandidates } from '../customer-phone'
 export const commandSchema = z
   .object({
     action: z.enum([
@@ -134,14 +135,13 @@ export async function runCommand(
                     key,
                 },
               },
+              { barcode: { equals: key } },
             ]),
           }
       }
       return store.find({
         collection,
-        pagination: ['stock', 'search_product', 'search_customer', 'low_stock'].includes(
-          input.action,
-        ),
+        pagination: true,
         limit: 100,
         where,
         user,
@@ -244,7 +244,7 @@ export async function runCommand(
               [input.action === 'search_customer' ? 'starts_with' : 'equals']: customerQuery,
             },
           },
-          { phone: { equals: customerQuery } },
+          ...customerPhoneCandidates(customerQuery).map((phone) => ({ phone: { equals: phone } })),
         ],
       })
     : { docs: [] as any[] }
@@ -253,7 +253,8 @@ export async function runCommand(
       const normalizedName = name.normalize('NFKC').trim().toLowerCase()
       return (
         customer.name.normalize('NFKC').trim().toLowerCase() === normalizedName ||
-        String(customer.phone || '').replace(/\D/g, '') === normalizedName.replace(/\D/g, '')
+        (/^[+\d\s().-]+$/.test(name) &&
+          customerPhone(String(customer.phone || '')) === customerPhone(name))
       )
     })
   const customer = matches.length === 1 ? matches[0] : undefined
@@ -427,7 +428,13 @@ export async function runCommand(
     if (change?.unitPrice != null) {
       const price = parseVoicePrice(change.unitPrice)
       if (price === null) return { response: 'कीमत स्पष्ट नहीं हुई। रुपये में बताइए।', draft: currentBill }
-      matchesByName[0].unitPrice = price
+      const factor = quantityInUnit(1, change.unit, matchesByName[0].unit)
+      if (factor === null)
+        return {
+          response: `कीमत की इकाई ${matchesByName[0].unit} से मेल नहीं खाती।`,
+          draft: currentBill,
+        }
+      matchesByName[0].unitPrice = price / Number(factor)
     }
     const next: Draft = {
       ...currentBill,
@@ -444,7 +451,7 @@ export async function runCommand(
   if (input.action === 'search_customer') {
     const docs = customers.docs.filter(
       (customer) =>
-        customer.phone === customerQuery ||
+        customerPhone(String(customer.phone || '')) === customerPhone(customerQuery) ||
         customer.name
           .normalize('NFKC')
           .trim()
@@ -487,6 +494,11 @@ export async function runCommand(
         return { response: 'बिल में वह आइटम नहीं मिला। उसका नाम दोबारा बताइए।', draft: previous }
       items.splice(0, items.length, ...kept)
     } else {
+      if (items.length + input.items.length > 300)
+        return {
+          response: 'एक बिल में अधिकतम 300 आइटम रख सकते हैं। इस बिल की समीक्षा करें या अलग बिल शुरू करें।',
+          draft: previous,
+        }
       const products = await find('products')
       for (const item of input.items) {
         const matching =
@@ -498,6 +510,8 @@ export async function runCommand(
                   itemName = productKey(item.name)
                 return (
                   productName === itemName ||
+                  productKey(product.sku) === itemName ||
+                  productKey(product.barcode || '') === itemName ||
                   productName.includes(itemName) ||
                   itemName.includes(productName)
                 )
@@ -621,10 +635,17 @@ export async function runCommand(
       item = input.items[0]
     const match = products.docs.filter(
       (product) =>
-        product.active && productKey(product.name) === productKey(item?.name || input.query || ''),
+        product.active &&
+        [product.name, product.sku, product.barcode].some(
+          (value) => value && productKey(value) === productKey(item?.name || input.query || ''),
+        ),
     )
     const product = match.length === 1 ? match[0] : undefined
-    const quantity = product && item ? quantityInUnit(item.quantity, item.unit, product.unit) : null
+    const parsedQuantity = item ? parseVoiceQuantity(item.quantity, item.unit) : null
+    const quantity =
+      product && parsedQuantity
+        ? quantityInUnit(parsedQuantity.quantity, parsedQuantity.unit, product.unit)
+        : null
     const missing = [
       ...(!product ? ['सामान का पूरा नाम बताइए।'] : []),
       ...(typeof quantity !== 'number' ? ['मात्रा और सही यूनिट बताइए।'] : []),

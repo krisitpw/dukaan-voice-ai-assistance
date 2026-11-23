@@ -35,8 +35,10 @@ import type { Draft } from '@/lib/voice/repository'
 import { conversationPanels } from '@/lib/voice/transcripts'
 import { incompleteDraftMessage } from '@/lib/voice/draft-feedback'
 import { createVoiceCommandQueue } from '@/lib/voice/command-queue'
+import { createConversationGate, conversationStatus } from '@/lib/voice/client-state'
 import { voiceScreens, type VoiceScreen, type VoiceNavigation } from '@/lib/voice/navigation'
 type Session = Partial<RTCSession> & {
+  turnVersion?: number
   sessionId: string
   engine: VoiceEngine
   mode: 'test' | 'shop'
@@ -53,6 +55,8 @@ type Engines = {
 }
 type Message = { role: 'user' | 'assistant'; text: string }
 const ms = (value: number | null) => (value === null ? '—' : `${Math.round(value)} ms`)
+const pendingConfirmationMessage =
+  'पिछला निर्देश अभी पूरा नहीं हुआ है। अपडेट किए हुए ड्राफ्ट की समीक्षा करके फिर पुष्टि करें।'
 function isExplicitCancellation(value: string) {
   return /^(?:cancel(?: the)?(?: current)? bill|cancel billing task|cancel session|stop this bill|बिल कैंसल(?: कर दो| कर दीजिए)?|बिल रद्द(?: कर दो| कर दीजिए)?|रद्द कर दो|रद्द कर दीजिए)$/i.test(
     value
@@ -149,6 +153,13 @@ export default function VoiceAITest({
     lastAgentText = useRef(''),
     listenRetry = useRef<ReturnType<typeof setTimeout> | null>(null),
     urls = useRef<string[]>([])
+  const stateGate = useRef(createConversationGate()),
+    latestServerTurn = useRef(0),
+    pendingManagedTurn = useRef<number | null>(null),
+    lastDeliveryRequest = useRef('')
+  const [processing, setProcessing] = useState(false),
+    [toolExecuting, setToolExecuting] = useState(false),
+    [transportReconnecting, setTransportReconnecting] = useState(false)
   draftRef.current = draft
   useEffect(() => {
     alive.current = true
@@ -181,22 +192,27 @@ export default function VoiceAITest({
     }, 1000)
     const statusAbort = new AbortController()
     let polling = false,
-      lastPoll = 0
+      lastPoll = 0,
+      checkingRemote = false,
+      pollingError = ''
     const poll = setInterval(() => {
       if (polling || (document.hidden && Date.now() - lastPoll < 15000)) return
       polling = true
       lastPoll = Date.now()
       void shopAPI(
-        `/app-api/voice/session/status?sessionId=${session.sessionId}`,
+        `/app-api/voice/session/status?sessionId=${session.sessionId}&remote=0`,
         undefined,
         'GET',
         statusAbort.signal,
       )
         .then((result) => {
           if (active.current?.sessionId !== session.sessionId) return
-          presentResult(result)
-          setDraft(result.draft || null)
-          draftRef.current = result.draft || null
+          if (!presentResult(result)) return
+          if (pollingError) {
+            const previousError = pollingError
+            setError((current) => (current === previousError ? '' : current))
+            pollingError = ''
+          }
           if (
             embedded &&
             result.draft?.resource === 'bills' &&
@@ -218,12 +234,40 @@ export default function VoiceAITest({
             void end(false)
         })
         .catch((e) => {
-          if (e.name !== 'AbortError') setError(e.message)
+          if (e.name !== 'AbortError' && active.current?.sessionId === session.sessionId) {
+            pollingError = e.message
+            setError(e.message)
+          }
         })
         .finally(() => {
           polling = false
         })
-    }, 5000)
+    }, 1500)
+    // A slow provider health request must not hold up local draft delivery.
+    const heartbeat = setInterval(() => {
+      if (session.engine !== 'agora' || checkingRemote) return
+      checkingRemote = true
+      void shopAPI(
+        `/app-api/voice/session/status?sessionId=${session.sessionId}&remote=1`,
+        undefined,
+        'GET',
+        statusAbort.signal,
+      )
+        .then((result) => {
+          if (active.current?.sessionId !== session.sessionId) return
+          if (result.remoteFailure) setNotice(result.remoteFailure)
+          if (result.expired || result.status === 'stopped') void end(false)
+        })
+        .catch((failure) => {
+          if (failure.name !== 'AbortError' && active.current?.sessionId === session.sessionId)
+            setNotice(
+              'Provider status check failed. Your current draft is preserved; check the connection.',
+            )
+        })
+        .finally(() => {
+          checkingRemote = false
+        })
+    }, 30000)
     const renew = setInterval(() => {
       void rtc.current
         ?.renew()
@@ -232,22 +276,46 @@ export default function VoiceAITest({
     return () => {
       clearInterval(tick)
       clearInterval(poll)
+      clearInterval(heartbeat)
       statusAbort.abort()
       clearInterval(renew)
     }
   }, [session?.sessionId])
   function presentResult(result: {
+    turnVersion?: number
+    toolExecuting?: boolean
+    deliveryReview?: { requestId: string; billId: string } | null
+    confirmationRequested?: boolean
     deliveryBillId?: string
     navigation?: VoiceNavigation | 'bills' | null
     draft?: Draft | null
     response?: string
     lastResponse?: string | null
   }) {
-    if (!embedded) return
-    if (result.deliveryBillId) {
-      setDeliveryBillId(result.deliveryBillId)
-      return
+    if (!stateGate.current(result)) return false
+    latestServerTurn.current = result.turnVersion!
+    if (pendingManagedTurn.current !== null && result.turnVersion! >= pendingManagedTurn.current) {
+      pendingManagedTurn.current = null
+      setError((current) => (current === pendingConfirmationMessage ? '' : current))
     }
+    setToolExecuting(result.toolExecuting === true)
+    if ('draft' in result) {
+      draftRef.current = result.draft || null
+      setDraft(result.draft || null)
+    }
+    setProcessing(pendingManagedTurn.current !== null)
+    const delivery = result.deliveryReview
+    if (delivery && delivery.requestId !== lastDeliveryRequest.current) {
+      lastDeliveryRequest.current = delivery.requestId
+      setDeliveryBillId(delivery.billId)
+    }
+    if (
+      result.confirmationRequested &&
+      result.draft &&
+      dismissedRevision.current !== result.draft.revision
+    )
+      setReview(true)
+    if (!embedded) return true
     const navigation = result.navigation
     const key = typeof navigation === 'string' ? navigation : navigation?.requestId
     if (navigation && key && key !== lastNavigation.current) {
@@ -264,6 +332,7 @@ export default function VoiceAITest({
       lastServerResponse.current = result.lastResponse
       setAssistantReply(result.lastResponse)
     }
+    return true
   }
   async function refresh(initial = false) {
     setError('')
@@ -364,8 +433,7 @@ export default function VoiceAITest({
         throw new Error(result.error?.message || 'The turn failed; draft preserved.')
       if (lifetime !== epoch.current || !alive.current) return
       append('assistant', result.response)
-      presentResult(result)
-      setDraft(result.draft || null)
+      if (!presentResult(result)) return
       setResponseTime(performance.now() - at)
       setStatus('Sarvam · ready for your next turn')
       void listen()
@@ -398,10 +466,8 @@ export default function VoiceAITest({
       if (lifetime !== epoch.current || !alive.current || active.current?.sessionId !== sessionId)
         return
       append('assistant', result.response)
-      presentResult(result)
+      if (!presentResult(result)) return
       lastServerResponse.current = result.response
-      draftRef.current = result.draft || null
-      setDraft(result.draft || null)
       if (result.draft?.resource === 'bills') {
         if (!embedded) setReview(true)
         setStatus(
@@ -541,8 +607,15 @@ export default function VoiceAITest({
     }
     pauseSamples()
     setBusy(true)
+    stateGate.current = createConversationGate()
+    latestServerTurn.current = 0
+    pendingManagedTurn.current = null
+    lastDeliveryRequest.current = ''
+    setProcessing(false)
+    setTransportReconnecting(false)
+    setMicrophone('Not requested')
     setCompleted(false)
-    setStatus('Connecting')
+    setStatus('Session starting')
     setError('')
     setUsageLimited(false)
     setNotice('')
@@ -604,8 +677,6 @@ export default function VoiceAITest({
         else setAgora(created.settings as AgoraEngineSettings)
       }
       if (resumeId) {
-        draftRef.current = created.draft || null
-        setDraft(created.draft || null)
         if (created.lastResponse) append('assistant', created.lastResponse)
         presentResult(created)
       }
@@ -629,6 +700,7 @@ export default function VoiceAITest({
             state: (value) => {
               if (canUpdate()) {
                 setClientConnected(value === 'CONNECTED')
+                setTransportReconnecting(value === 'RECONNECTING')
                 setStatus(
                   value === 'CONNECTED' ? 'RTC joined · waiting for microphone and agent' : value,
                 )
@@ -703,17 +775,22 @@ export default function VoiceAITest({
                       await confirm(item.text, undefined, draftRef.current)
                       return
                     }
+                    if (!created!.localToolFallback) {
+                      pendingManagedTurn.current =
+                        Math.max(latestServerTurn.current, pendingManagedTurn.current || 0) + 1
+                      setProcessing(true)
+                    }
                     if (created!.localToolFallback) {
                       await sendLocalAgoraCommand(item.text, created!.sessionId)
                       return
                     }
-                    await shopAPI(`/app-api/voice/session/status?sessionId=${created!.sessionId}`)
+                    await shopAPI(
+                      `/app-api/voice/session/status?sessionId=${created!.sessionId}&remote=0`,
+                    )
                       .then((result) => {
                         if (active.current?.sessionId !== created!.sessionId) return
-                        presentResult(result)
+                        if (!presentResult(result)) return
                         if (result.draft) {
-                          draftRef.current = result.draft
-                          setDraft(result.draft)
                           if (embedded && result.draft.resource === 'bills') {
                             setStatus(
                               result.draft.missing?.length
@@ -850,8 +927,7 @@ export default function VoiceAITest({
         { sessionId: id, revision: pending.revision },
         'DELETE',
       )
-      draftRef.current = null
-      setDraft(null)
+      presentResult(result)
       setReview(false)
       append('assistant', result.message)
       setStatus('अगला काम बताइए।')
@@ -952,6 +1028,15 @@ export default function VoiceAITest({
       return
     }
     if (confirming.current) return
+    if (
+      value.engine === 'agora' &&
+      !value.localToolFallback &&
+      pendingManagedTurn.current !== null
+    ) {
+      setError(pendingConfirmationMessage)
+      if (edits) throw new Error(pendingConfirmationMessage)
+      return
+    }
     if (latest.missing.length && edits === undefined) {
       const message = incompleteDraftMessage(latest)
       setError(message)
@@ -975,8 +1060,7 @@ export default function VoiceAITest({
         confirmation,
         ...(edits ? { edits } : {}),
       })
-      draftRef.current = result.draft || null
-      setDraft(result.draft || null)
+      presentResult(result)
       setReview(false)
       const receipt = result.message || 'आपका बदलाव सेव हो गया है।'
       onRecordsChanged?.()
@@ -1104,6 +1188,24 @@ export default function VoiceAITest({
     session?.engine === 'sarvam'
       ? recording
       : Boolean(clientConnected && agent && microphone.startsWith('Allowed'))
+  const liveStatus =
+    busy && !session
+      ? 'Session starting'
+      : session?.engine === 'agora'
+        ? conversationStatus({
+            failed: Boolean(error),
+            starting: false,
+            reconnecting: transportReconnecting,
+            connected: clientConnected,
+            microphone: microphone.startsWith('Allowed'),
+            agent,
+            muted,
+            speaking,
+            processing,
+            toolExecuting,
+            draft,
+          })
+        : status
   const avatarState: AvatarState = error
     ? 'error'
     : session && muted
@@ -1374,13 +1476,13 @@ export default function VoiceAITest({
                 Use the Voice button in the bottom bar to start.
               </p>
             )}
-            <div className="sr-only" role="status">
+            <div className="text-center text-xs text-slate-500" role="status">
               {busy
-                ? 'Connecting…'
+                ? liveStatus
                 : session
                   ? muted
                     ? 'Microphone paused'
-                    : status
+                    : liveStatus
                   : completed
                     ? 'Bill completed'
                     : engines
@@ -1390,7 +1492,11 @@ export default function VoiceAITest({
           </section>
         </div>
         {deliveryBillId && (
-          <InvoiceDeliveryReview billId={deliveryBillId} onClose={() => setDeliveryBillId(null)} />
+          <InvoiceDeliveryReview
+            key={deliveryBillId}
+            billId={deliveryBillId}
+            onClose={() => setDeliveryBillId(null)}
+          />
         )}
         {manualBill && (
           <Modal title="बिल बनाना" close={() => setManualBill(false)}>
@@ -1434,6 +1540,13 @@ export default function VoiceAITest({
           </header>
         )}
         <main className={embedded ? 'content voice-live-content space-y-4' : 'content space-y-5'}>
+          {deliveryBillId && (
+            <InvoiceDeliveryReview
+              key={deliveryBillId}
+              billId={deliveryBillId}
+              onClose={() => setDeliveryBillId(null)}
+            />
+          )}
           {embedded && (
             <section className="voice-assistant-card" aria-label="Dukaan AI voice assistant">
               <AIAvatar state={avatarState} />
@@ -1759,7 +1872,7 @@ export default function VoiceAITest({
                     )}
                   </div>
                   <p role="status" className="text-sm font-bold">
-                    {status}
+                    {liveStatus}
                   </p>
                   <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
                     {[

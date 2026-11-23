@@ -4,13 +4,22 @@ import { engineReadiness } from '@/lib/voice/engine-status'
 import { sessionIdSchema } from '@/lib/voice/catalog'
 import { privateJSON } from '@/lib/voice/http'
 import { findActiveVoiceSession } from '@/lib/voice/repository'
+import { instrumentRoute } from '@/lib/performance'
 export async function GET(request: Request) {
+  return instrumentRoute('voice.status', handle)(request)
+}
+async function handle(request: Request) {
   try {
     const user = await requireAppUser(),
-      id = new URL(request.url).searchParams.get('sessionId')
+      params = new URL(request.url).searchParams,
+      id = params.get('sessionId')
     return privateJSON(
       id
-        ? await voiceSessionStatus(user, sessionIdSchema.parse({ sessionId: id }).sessionId)
+        ? await voiceSessionStatus(
+            user,
+            sessionIdSchema.parse({ sessionId: id }).sessionId,
+            params.get('remote') !== '0',
+          )
         : {
             ok: true,
             language: user.language,

@@ -4,9 +4,16 @@ import { z } from 'zod'
 import { ApiError } from '../api-error'
 import type { MySQLStore } from '../mysql/store'
 import { trackService } from '../subscriptions'
+import { correlatePerformance } from '../performance'
 import { executeVoiceCommand } from './assistant'
 import { commandSchema } from './commands'
-import { saveConversation, withConversation, shopOf, type VoiceUser } from './repository'
+import {
+  saveConversation,
+  withConversation,
+  shopOf,
+  conversationView,
+  type VoiceUser,
+} from './repository'
 
 // The managed model proposes commands; Agora supplies the call ID outside those arguments.
 export const agoraToolArguments = z
@@ -19,7 +26,7 @@ export const agoraToolArguments = z
       .describe('Use contextRevision from the latest tool result, or 0 before the first command.'),
   })
   .strict()
-const envelope = z
+export const agoraToolEnvelope = z
   .object({
     arguments: commandSchema,
     draftRevision: z.number().int().nonnegative(),
@@ -37,7 +44,13 @@ export async function executeAgoraTool(
   input: unknown,
   store?: MySQLStore,
 ) {
-  const body = envelope.parse(input)
+  const body = agoraToolEnvelope.parse(input)
+  correlatePerformance({
+    sessionId,
+    toolCallId: body.toolCallId,
+    action: body.arguments.action,
+    draftRevision: body.draftRevision,
+  })
   const hash = createHash('sha256')
     .update(JSON.stringify({ command: body.arguments, revision: body.draftRevision }))
     .digest('hex')
@@ -64,7 +77,8 @@ export async function executeAgoraTool(
             'TOOL_REQUEST_CHANGED',
             'This tool call ID already belongs to another command.',
           )
-        return { ...prior.result, replayed: true }
+        correlatePerformance({ draftRevision: context.revision })
+        return { ...prior.result, ...conversationView(context), replayed: true }
       }
       if (context.agoraToolIds?.includes(body.toolCallId))
         throw new ApiError(
@@ -104,12 +118,15 @@ export async function executeAgoraTool(
         1,
         async () => {
           const result = await executeVoiceCommand('agora', user, body.arguments, context, tx)
+          context.confirmationRequested = result.confirmationRequested === true
+          if (result.deliveryBillId)
+            context.deliveryReview = { billId: result.deliveryBillId, requestId: body.toolCallId }
           context.turnVersion = (context.turnVersion || 0) + 1
+          correlatePerformance({ draftRevision: context.revision })
           context.history.push({ role: 'assistant', content: result.response })
           const reply = {
             ...result,
-            contextRevision: context.revision,
-            draft: context.draft || null,
+            ...conversationView(context),
             saved: false,
             lastConfirmed: context.lastSaved || null,
             confirmationRequired: Boolean(context.draft),

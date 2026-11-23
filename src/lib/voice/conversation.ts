@@ -1,5 +1,6 @@
 import 'server-only'
 import { z } from 'zod'
+import { createHash } from 'node:crypto'
 import { sarvamFetch } from './sarvam'
 import { executeVoiceCommand } from './assistant'
 import { commandSchema, type ShopCommand } from './commands'
@@ -13,6 +14,7 @@ import { getStore, type MySQLStore } from '../mysql/store'
 import {
   loadSession,
   readConversation,
+  conversationView,
   withConversation,
   saveConversation,
   shopOf,
@@ -85,6 +87,7 @@ export async function conversationTurn(
   ) => Promise<ShopCommand> = async (_user, text, context) => textCommand(text, context),
 ) {
   const body = turnSchema.parse(input),
+    hash = createHash('sha256').update(body.text).digest('hex'),
     store = base || (await getStore()),
     row = await store.withShopLock(shopOf(user), (locked) =>
       loadSession(user, body.sessionId, locked),
@@ -99,7 +102,28 @@ export async function conversationTurn(
       'ENGINE_MISMATCH',
       'Agora conversation turns must use its RTC agent and scoped ShopCommand tools; the Sarvam interpreter cannot serve an Agora session.',
     )
-  if (snapshot.processed?.[body.turnId]) return snapshot.processed[body.turnId]
+  function replay(context: Conversation) {
+    if (context.processedIds?.[body.turnId] && context.processedIds[body.turnId] !== hash)
+      throw new ApiError(
+        409,
+        'TURN_REQUEST_CHANGED',
+        'This turn ID already belongs to another command.',
+      )
+    if (context.processed?.[body.turnId])
+      return {
+        ...(context.processed[body.turnId] as object),
+        ...conversationView(context),
+        replayed: true,
+      }
+    if (context.processedIds?.[body.turnId])
+      throw new ApiError(
+        409,
+        'TURN_REPLAY_EXPIRED',
+        'This turn was already processed. Review the latest draft.',
+      )
+  }
+  const previous = replay(snapshot)
+  if (previous) return previous
   const command = localAgora
     ? await understandLocal(user, body.text, snapshot)
     : await interpret(
@@ -114,7 +138,14 @@ export async function conversationTurn(
     user,
     body.sessionId,
     async (store, locked, context) => {
-      if (context.processed?.[body.turnId]) return context.processed[body.turnId]
+      const previous = replay(context)
+      if (previous) return previous
+      if (Object.keys(context.processedIds || {}).length >= 500)
+        throw new ApiError(
+          409,
+          'CONTEXT_LIMIT',
+          'Review and save or cancel the draft, then start a new conversation.',
+        )
       if (
         (context.turnVersion || 0) !== (snapshot.turnVersion || 0) ||
         context.revision !== snapshot.revision ||
@@ -127,6 +158,9 @@ export async function conversationTurn(
         )
       const engine = localAgora ? 'agora' : 'sarvam'
       const result = await executeVoiceCommand(engine, user, command, context, store)
+      context.confirmationRequested = result.confirmationRequested === true
+      if (result.deliveryBillId)
+        context.deliveryReview = { billId: result.deliveryBillId, requestId: body.turnId }
       context.turnVersion = (context.turnVersion || 0) + 1
       context.history.push(
         { role: 'user', content: body.text },
@@ -135,7 +169,7 @@ export async function conversationTurn(
       const reply = {
         ok: true,
         ...result,
-        draft: context.draft || null,
+        ...conversationView(context),
         testOnly: locked.mode === 'test',
         saved: false,
         localFallback: localAgora,
@@ -144,6 +178,7 @@ export async function conversationTurn(
         ...Object.fromEntries(Object.entries(context.processed || {}).slice(-4)),
         [body.turnId]: reply,
       }
+      context.processedIds = { ...context.processedIds, [body.turnId]: hash }
       await saveConversation(store, locked, context)
       return reply
     },

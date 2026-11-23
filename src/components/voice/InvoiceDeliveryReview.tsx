@@ -79,6 +79,11 @@ export default function InvoiceDeliveryReview({
             <p role="status" className="text-sm">
               Status: {preview.status}
             </p>
+            {preview.errorCode && (
+              <p role="alert" className="text-sm text-red-700">
+                Delivery error: {preview.errorCode}
+              </p>
+            )}
             <p className="text-xs text-slate-500">
               A private PDF is uploaded directly to Meta. Accepted is not delivered. Meta may
               require an open customer-service window or approved template.

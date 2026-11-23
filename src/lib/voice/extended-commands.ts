@@ -8,6 +8,7 @@ import { draftMissing, fieldsForDraft, parseDraftFields } from './action-fields'
 import type { ShopCommand, CommandResult } from './commands'
 import type { Conversation, Draft, VoiceUser } from './repository'
 import type { VoiceNavigation } from './navigation'
+import { customerPhone, customerPhoneCandidates } from '../customer-phone'
 
 export async function extendedCommand(
   user: VoiceUser,
@@ -18,7 +19,7 @@ export async function extendedCommand(
   const all = <C extends 'bills' | 'customers' | 'products' | 'expenses' | 'payments'>(
     collection: C,
     where = {},
-  ) => store.find({ collection, user, overrideAccess: false, depth: 0, pagination: false, where })
+  ) => store.find({ collection, user, overrideAccess: false, depth: 0, limit: 100, where })
   const navigate = (screen: VoiceNavigation['screen'], id?: string) => {
     const navigation: VoiceNavigation = { screen, ...(id ? { id } : {}), requestId: randomUUID() }
     context.navigation = navigation
@@ -194,20 +195,32 @@ export async function extendedCommand(
           ? ['id', 'name', 'phone']
           : ['id', 'description']
   const records = input.query
-    ? await all(resource, { or: fields.map((field) => ({ [field]: { equals: input.query } })) })
+    ? await all(resource, {
+        or: fields.flatMap((field) =>
+          field === 'phone'
+            ? customerPhoneCandidates(input.query!).map((phone) => ({ phone: { equals: phone } }))
+            : [{ [field]: { equals: input.query } }],
+        ),
+      })
     : { docs: [] as any[] }
   const query = productKey(input.query || '')
   const matches = query
     ? records.docs.filter((record) => {
         const value = record as unknown as Record<string, unknown>
-        return [
-          value.id,
-          value.name,
-          value.phone,
-          value.sku,
-          value.invoiceNumber,
-          value.description,
-        ].some((v) => v != null && productKey(String(v)) === query)
+        return (
+          [
+            value.id,
+            value.name,
+            value.phone,
+            value.sku,
+            value.barcode,
+            value.invoiceNumber,
+            value.description,
+          ].some((v) => v != null && productKey(String(v)) === query) ||
+          (resource === 'customers' &&
+            /^[+\d\s().-]+$/.test(input.query || '') &&
+            customerPhone(String(value.phone || '')) === customerPhone(input.query!))
+        )
       })
     : []
   if (matches.length !== 1) {

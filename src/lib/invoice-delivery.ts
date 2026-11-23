@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { ApiError } from './api-error'
 import { getStore, type MySQLStore } from './mysql/store'
 import { getPool } from './mysql/database'
+import { resolveCredential } from './provider-credentials'
 import { requireFeature, trackService } from './subscriptions'
 import { activeProvider } from './provider-manager'
 import { whatsappConfiguration, whatsappReadiness, graphVersion } from './whatsapp'
@@ -191,7 +192,8 @@ export async function sendInvoiceDocument(
     },
   )
   if (!upload.ok)
-    throw new ApiError(
+    throw await metaRejection(
+      upload,
       502,
       'MEDIA_REJECTED',
       `Meta rejected the invoice upload (${upload.status}).`,
@@ -214,7 +216,8 @@ export async function sendInvoiceDocument(
     },
   )
   if (!response.ok)
-    throw new ApiError(
+    throw await metaRejection(
+      response,
       502,
       'WHATSAPP_REJECTED',
       `Meta rejected delivery (${response.status}). Check the customer-service window or approved template requirements.`,
@@ -228,6 +231,17 @@ export async function sendInvoiceDocument(
       'Meta did not return a message identifier. Do not automatically retry.',
     )
   return { id, phoneId }
+}
+/** Keep only Meta's numeric error code; upstream text may contain private data. */
+async function metaRejection(response: Response, status: number, code: string, message: string) {
+  const body = await response.json().catch(() => null)
+  const metaCode = body?.error?.code
+  return new ApiError(
+    status,
+    code,
+    message,
+    Number.isSafeInteger(metaCode) && metaCode >= 0 ? { metaCode: String(metaCode) } : undefined,
+  )
 }
 export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
   const body = deliveryConfirmation.parse(input),
@@ -328,7 +342,9 @@ export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
       'UPDATE dukaan_invoice_deliveries SET status=?,errorCode=?,providerMessageId=COALESCE(?,providerMessageId),updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND shop=?',
       [
         definite ? 'failed' : 'uncertain',
-        error instanceof ApiError ? error.code : 'SEND_UNCERTAIN',
+        error instanceof ApiError
+          ? (error.details as { metaCode?: string } | undefined)?.metaCode || error.code
+          : 'SEND_UNCERTAIN',
         acceptedMessageId || null,
         row.id,
         shopOf(user),
@@ -340,15 +356,20 @@ export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
       definite
         ? 'Meta rejected this invoice delivery. Review the configuration before creating a new request.'
         : 'Delivery outcome is uncertain. This request will not resend automatically; check Meta and delivery status first.',
+      error instanceof ApiError ? error.details : undefined,
     )
   }
 }
 export async function invoiceDeliveryStatus(user: VoiceUser, id: string) {
   z.uuid().parse(id)
   await ensureDeliverySchema()
+  const phoneId = await resolveCredential('whatsapp', 'WHATSAPP_PHONE_NUMBER_ID').catch((error) => {
+    if (error instanceof ApiError && error.code === 'PROVIDER_NOT_CONFIGURED') return null
+    throw error
+  })
   const [rows] = await getPool().query<any[]>(
-    `SELECT d.id,d.bill,COALESCE(m.status,r.status,CASE WHEN d.status='sending' AND d.updatedAt<DATE_SUB(UTC_TIMESTAMP(3),INTERVAL 2 MINUTE) THEN 'uncertain' ELSE d.status END) AS status,d.errorCode,d.updatedAt FROM dukaan_invoice_deliveries d LEFT JOIN dukaan_whatsapp_messages m ON m.providerMessageId=d.providerMessageId LEFT JOIN dukaan_whatsapp_receipts r ON r.providerMessageId=d.providerMessageId WHERE d.id=? AND d.shop=? AND d.userId=?`,
-    [id, shopOf(user), user.id],
+    `SELECT d.id,d.bill,COALESCE(m.status,r.status,CASE WHEN d.status='sending' AND d.updatedAt<DATE_SUB(UTC_TIMESTAMP(3),INTERVAL 2 MINUTE) THEN 'uncertain' ELSE d.status END) AS status,CASE WHEN m.status IS NOT NULL THEN m.errorCode WHEN r.status IS NOT NULL THEN r.errorCode ELSE d.errorCode END AS errorCode,d.updatedAt FROM dukaan_invoice_deliveries d LEFT JOIN dukaan_whatsapp_messages m ON m.providerMessageId=d.providerMessageId AND m.shop=d.shop LEFT JOIN dukaan_whatsapp_receipts r ON r.providerMessageId=d.providerMessageId AND r.phoneNumberId=COALESCE(m.phoneNumberId,?) WHERE d.id=? AND d.shop=? AND d.userId=?`,
+    [phoneId, id, shopOf(user), user.id],
   )
   if (!rows[0]) throw new ApiError(404, 'DELIVERY_NOT_FOUND', 'Invoice delivery not found.')
   return { ok: true, ...rows[0] }
