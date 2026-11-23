@@ -1,5 +1,7 @@
 # Voice actions across the shop app
 
+> Historical implementation report: the Wispr-compatible dictation module was subsequently removed at the user’s request. See [the removal report](WISPR_REMOVAL.md) for current behavior; earlier dictation references below describe the previous version.
+
 ## Objective
 
 Extend the current Sarvam/Agora assistant without replacing its transport, provider configuration, shop access rules, business validation, or invoice calculations. The assistant should prepare and edit real shop records, save only after an explicit spoken or button confirmation, answer questions from actual shop data, and remain connected while the user moves between modules.

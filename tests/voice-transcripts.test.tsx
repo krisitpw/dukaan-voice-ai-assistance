@@ -126,12 +126,17 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
     token: 'synthetic-not-a-real-token',
     expiresAt: new Date(Date.now() + 60000).toISOString(),
   }
+  const states: string[] = [],
+    failures: string[] = []
   let received: Transcript[] = []
-  let signaling: FakeSignaling
+  let signaling!: FakeSignaling
   class FakeSignaling extends EventEmitter {
     subscribed = false
-    constructor() {
+    constructor(_appId: string, _uid: string, config: { logLevel: string; logUpload: boolean }) {
       super()
+      assert.equal(config.logLevel, 'none')
+      assert.equal(config.logUpload, false)
+      calls.push('rtm-create')
       signaling = this
     }
     addEventListener(event: string, handler: (...args: any[]) => void) {
@@ -179,6 +184,7 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
     async join() {
       assert(signaling.subscribed)
       calls.push('join')
+      client.emit('connection-state-change', 'CONNECTED', 'CONNECTING')
     },
     async publish() {
       calls.push('publish')
@@ -204,8 +210,13 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
   })
   t.mock.module('agora-rtc-sdk-ng', {
     defaultExport: {
-      setLogLevel() {},
-      disableLogUpload() {},
+      setLogLevel(level: number) {
+        assert.equal(level, 4)
+        calls.push('configure-logs')
+      },
+      disableLogUpload() {
+        calls.push('disable-logs')
+      },
       on() {},
       off() {},
       createClient: () => client,
@@ -225,7 +236,9 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
   t.mock.module('agora-rtm', { defaultExport: { RTM: FakeSignaling } })
   const { connectRTC } = await import('../src/components/voice/rtc-client')
   const handle = await connectRTC(session, {
-    state() {},
+    state(value) {
+      states.push(value)
+    },
     agent() {},
     microphone() {},
     audio() {},
@@ -234,7 +247,7 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
     metrics() {},
     reconnecting() {},
     error(message) {
-      assert.fail(message)
+      failures.push(message)
     },
     renew: async () => session,
     transcripts(items) {
@@ -243,6 +256,17 @@ test('RTC startup subscribes Signaling before publishing and delivers real toolk
   })
   try {
     assert(calls.indexOf('subscribe') < calls.indexOf('publish'))
+    assert(calls.indexOf('disable-logs') < calls.indexOf('rtm-create'))
+    assert.equal(states.at(-1), 'CONNECTED')
+    assert.deepEqual(failures, [])
+    signaling.emit('linkState', { serviceType: 'MESSAGE', currentState: 'DISCONNECTED' })
+    assert.equal(states.at(-1), 'RECONNECTING')
+    signaling.emit('linkState', { serviceType: 'MESSAGE', currentState: 'CONNECTED' })
+    assert.equal(states.at(-1), 'CONNECTED')
+    client.emit('connection-state-change', 'DISCONNECTED', 'CONNECTED', 'NETWORK_ERROR')
+    assert.match(failures.at(-1)!, /bill is safe/)
+    client.emit('connection-state-change', 'CONNECTED', 'RECONNECTING')
+    assert.equal(states.at(-1), 'CONNECTED')
     await handle.speak('Backend confirmed: bill saved')
     assert(calls.includes('agent-speak'))
     await handle.mute(true)

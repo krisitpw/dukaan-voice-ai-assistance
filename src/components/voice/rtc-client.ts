@@ -37,22 +37,29 @@ export async function connectRTC(
   events: RTCCallbacks,
   signal?: AbortSignal,
 ): Promise<RTCHandle> {
-  const [{ default: AgoraRTC }, { default: AgoraRTM }, kit] = await Promise.all([
-    import('agora-rtc-sdk-ng'),
+  const { default: AgoraRTC } = await import('agora-rtc-sdk-ng')
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  // Apply public logging controls before loading the secondary SDKs.
+  AgoraRTC.setLogLevel(4)
+  AgoraRTC.disableLogUpload()
+  const [{ default: AgoraRTM }, kit] = await Promise.all([
     import('agora-rtm'),
     import('agora-agent-client-toolkit'),
   ])
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-  AgoraRTC.setLogLevel(4)
-  AgoraRTC.disableLogUpload()
   const client: IAgoraRTCClient = AgoraRTC.createClient({ mode: 'rtc', codec: 'vp8' }),
-    rtm: RTMClient = new AgoraRTM.RTM(session.appId, session.uid, { logLevel: 'none' })
+    rtm: RTMClient = new AgoraRTM.RTM(session.appId, session.uid, {
+      logLevel: 'none',
+      logUpload: false,
+    })
   let mic: IMicrophoneAudioTrack | undefined,
     remote: IRemoteAudioTrack | undefined,
     closed = false,
     destroyed = false,
     timer: ReturnType<typeof setInterval> | undefined,
     audioSeen = false,
+    rtcState = 'CONNECTING',
+    signalingReady = false,
     isMuted = false,
     renewing: Promise<void> | null = null
   const autoplayFailed = () => {
@@ -66,6 +73,7 @@ export async function connectRTC(
     rtmEngine: rtm,
     renderMode: kit.TranscriptHelperMode.TEXT,
     enableLog: false,
+    enableAgoraMetrics: false,
   })
   const renew = async () => {
     if (closed) return
@@ -122,10 +130,29 @@ export async function connectRTC(
     if (closed || signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   }
   signal?.addEventListener('abort', abort, { once: true })
-  client.on('connection-state-change', (state) => {
+  const publishConnection = () => {
+    if (!closed)
+      events.state(rtcState === 'CONNECTED' && !signalingReady ? 'RECONNECTING' : rtcState)
+  }
+  rtm.addEventListener('linkState', (event) => {
+    if (closed || event.serviceType !== 'MESSAGE') return
+    signalingReady = event.currentState === 'CONNECTED'
+    publishConnection()
+    if (event.currentState === 'FAILED' || event.currentState === 'SUSPENDED')
+      events.error(
+        'Voice messaging connection was lost. Your bill is safe. Reconnect the conversation.',
+      )
+    else if (event.currentState === 'DISCONNECTED') events.reconnecting()
+  })
+  client.on('connection-state-change', (state, _previous, reason) => {
     if (closed) return
-    events.state(state)
+    rtcState = state
+    publishConnection()
     if (state === 'RECONNECTING') events.reconnecting()
+    if (state === 'DISCONNECTED' && reason && reason !== 'LEAVE') {
+      events.agent(false)
+      events.error('Voice connection was lost. Your bill is safe. Check the network and reconnect.')
+    }
   })
   client.on(
     'token-privilege-will-expire',
@@ -163,20 +190,27 @@ export async function connectRTC(
       !closed && events.transcripts(normalizeTranscripts(items, session.uid, session.agentUid)),
   )
   toolkit.on(kit.AgoraVoiceAIEvents.AGENT_INTERRUPTED, () => {
+    if (closed) return
     events.speaking(false)
     events.interrupted()
   })
   toolkit.on(kit.AgoraVoiceAIEvents.AGENT_SPEAKING_CHANGED, (_uid, speaking) => {
-    if (String(_uid) !== session.agentUid) return
+    if (closed || String(_uid) !== session.agentUid) return
     if (speaking) remote?.setVolume(isMuted ? 0 : 100)
     events.speaking(speaking)
   })
-  toolkit.on(kit.AgoraVoiceAIEvents.AGENT_ERROR, () =>
-    events.error(
-      'The agent reported a provider error. Inspect the configured models, credentials and quota.',
-    ),
+  toolkit.on(
+    kit.AgoraVoiceAIEvents.AGENT_ERROR,
+    () =>
+      !closed &&
+      events.error(
+        'The agent reported a provider error. Inspect the configured models, credentials and quota.',
+      ),
   )
-  toolkit.on(kit.AgoraVoiceAIEvents.AGENT_METRICS, (_uid, metrics) => events.metrics(metrics))
+  toolkit.on(
+    kit.AgoraVoiceAIEvents.AGENT_METRICS,
+    (_uid, metrics) => !closed && events.metrics(metrics),
+  )
   try {
     assertOpen()
     AgoraRTC.on('autoplay-failed', autoplayFailed)
@@ -188,6 +222,7 @@ export async function connectRTC(
     // Without this subscription, channel transcripts/activity never arrive.
     await rtm.subscribe(session.channel, { withMessage: true, withPresence: true })
     assertOpen()
+    signalingReady = true
     // The server token uses the UID account form; RTC and RTM identities must match.
     await client.join(session.appId, session.channel, session.token, session.uid)
     assertOpen()

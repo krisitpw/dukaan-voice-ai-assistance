@@ -4,6 +4,8 @@ import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   findActiveVoiceSession,
+  loadSession,
+  confirmDraft,
   saveConversation,
   type VoiceSession,
   type VoiceUser,
@@ -195,4 +197,23 @@ test('Agora recovery never silently resumes the independent Sarvam engine', asyn
     (await resumeVoiceSession(user, f.row.id, 'shop', f.store, 'sarvam')).engine,
     'sarvam',
   )
+})
+
+test('retired text contexts cannot be resumed or confirmed after module removal', async () => {
+  const f = fixture()
+  f.row.config.inputMode = 'dictation'
+  delete f.row.config.engine
+  f.row.status = 'dictation'
+  const before = structuredClone(f.row)
+  f.store.withShopLock = async (_shop, run) => run(f.store)
+  await assert.rejects(
+    loadSession(user, f.row.id, f.store),
+    (error) => error instanceof Error && /retired input context/.test(error.message),
+  )
+  await assert.rejects(
+    confirmDraft(user, f.row.id, 1, 'हाँ', undefined, f.store),
+    (error) => error instanceof Error && /independent engine/.test(error.message),
+  )
+  assert.equal(f.writes(), 0)
+  assert.deepEqual(f.row, before)
 })

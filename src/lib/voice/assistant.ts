@@ -18,7 +18,7 @@ export async function executeVoiceCommand(
 }
 export const confirmVoiceAction = confirmDraft
 
-/** Shared action boundary for voice, typed commands and external dictation. */
+/** Shared action boundary for voice and typed shop commands. */
 export async function executeBusinessCommand(
   user: VoiceUser,
   command: unknown,

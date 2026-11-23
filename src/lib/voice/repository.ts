@@ -31,7 +31,6 @@ export type Conversation = {
   llmUsageId?: string
   usageId?: string
   processed?: Record<string, unknown>
-  processedTurnIds?: string[]
   agoraToolIds?: string[]
   agoraTools?: Record<string, { hash: string; result: Record<string, unknown> }>
   navigation?: VoiceNavigation | 'bills'
@@ -47,7 +46,7 @@ export type VoiceSession = {
   mode: 'test' | 'shop'
   status: string
   config: {
-    inputMode?: never
+    inputMode?: string
     engine?: 'sarvam' | 'agora'
     engineSettings?: any
     requestHash?: string
@@ -65,10 +64,7 @@ export type VoiceSession = {
   createdAt: Date
   context: unknown
 }
-export type DictationSession = Omit<VoiceSession, 'config'> & {
-  config: { inputMode: 'dictation'; engine?: never }
-}
-export type ConversationSession = VoiceSession | DictationSession
+export type ConversationSession = VoiceSession
 export const unpack = (value: unknown): any =>
   typeof value === 'string' ? JSON.parse(value) : value
 export async function findActiveVoiceSession(user: VoiceUser, store?: MySQLStore) {
@@ -100,11 +96,11 @@ export async function loadSession(
   allowExpired = false,
 ): Promise<VoiceSession> {
   const row = await loadConversationSession(user, id, store, lock, allowExpired)
-  if (row.config.inputMode === 'dictation')
+  if (row.config.inputMode)
     throw new ApiError(
       409,
       'INPUT_MODE_MISMATCH',
-      'Dictation contexts cannot be used as live voice sessions.',
+      'This retired input context cannot be used as a live voice session.',
     )
   return row as VoiceSession
 }
@@ -163,16 +159,13 @@ export async function withConversation<T>(
 ) {
   return (base || (await getStore())).withShopLock(shopOf(user), async (store) => {
     const row = await loadConversationSession(user, id, store, true)
-    if (!row.config.engine && row.config.inputMode !== 'dictation')
+    if (!row.config.engine || row.config.inputMode)
       throw new ApiError(
         409,
         'LEGACY_SESSION',
         'End the old combined session and start an independent engine.',
       )
-    if (
-      !['active', 'starting', 'RUNNING', 'STARTING'].includes(row.status) &&
-      !(row.config.inputMode === 'dictation' && row.status === 'dictation')
-    )
+    if (!['active', 'starting', 'RUNNING', 'STARTING'].includes(row.status))
       throw new ApiError(409, 'SESSION_CLOSED', 'Start a new voice conversation.')
     return run(store, row, readConversation(row))
   })

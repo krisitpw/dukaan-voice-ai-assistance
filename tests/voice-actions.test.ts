@@ -17,7 +17,6 @@ import type { MySQLStore } from '../src/lib/mysql/store'
 import { schemas } from '../src/lib/mysql/schema'
 import { ApiError } from '../src/lib/api-error'
 import { normalizeTranscripts, conversationPanels } from '../src/lib/voice/transcripts'
-import { dictationTurn } from '../src/lib/voice/dictation'
 import { calculateBillAmounts } from '../src/lib/bill-calculations'
 
 process.env.PROVIDER_CREDENTIALS_ENCRYPTION_KEY = randomBytes(32).toString('base64')
@@ -553,208 +552,6 @@ test('transcript identity normalization and Sarvam messages populate both conver
   assert.equal(sarvam.response, 'बिक्री ₹140 है')
 })
 
-test('dictation loads both new and existing contexts only through a transaction-bound store', async () => {
-  const f = fixture()
-  // Match the real MySQLStore: the root store has no transaction connection.
-  // withShopLock supplies a separate transaction-bound store to its callback.
-  const root = new Proxy(f.store, {
-    get(target, key, receiver) {
-      if (key === 'getTransactionConnection')
-        return () => {
-          throw new Error('An active transaction is required.')
-        }
-      const value = Reflect.get(target, key, receiver)
-      return typeof value === 'function' ? value.bind(target) : value
-    },
-  })
-  const requestId = randomUUID()
-  const first = (await dictationTurn(
-    user,
-    {
-      requestId,
-      turnId: randomUUID(),
-      text: 'bill banao',
-    },
-    root,
-  )) as any
-  assert.equal(first.saved, false)
-  assert.equal(first.draft.resource, 'bills')
-  const followup = (await dictationTurn(
-    user,
-    {
-      requestId,
-      turnId: randomUUID(),
-      sessionId: first.sessionId,
-      text: 'cancel bill',
-    },
-    root,
-  )) as any
-  assert.equal(followup.draft, null)
-  assert.equal(f.memory.records.bills.length, 0)
-})
-
-test('dictation creates a text-only context, accumulates catalog bill items and reuses explicit confirmation', async () => {
-  const f = fixture()
-  f.memory.records.products.push(
-    {
-      id: 'sugar',
-      shop: user.shop,
-      name: 'Sugar',
-      sku: 'SUG',
-      active: true,
-      unit: 'kg',
-      salePrice: 55,
-      stock: 20,
-    },
-    {
-      id: 'flour',
-      shop: user.shop,
-      name: 'Flour',
-      sku: 'FLR',
-      active: true,
-      unit: 'kg',
-      salePrice: 45,
-      stock: 20,
-    },
-  )
-  f.memory.records.customers.push({
-    id: 'ramesh',
-    shop: user.shop,
-    name: 'Ramesh',
-    phone: '9876543210',
-  })
-  const requestId = randomUUID(),
-    firstTurn = randomUUID()
-  const send = (text: string, sessionId?: string, turnId = randomUUID()) =>
-    dictationTurn(user, { requestId, turnId, sessionId, text }, f.store) as Promise<any>
-  const first = await send(
-    'Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo.',
-    undefined,
-    firstTurn,
-  )
-  assert.equal(first.saved, false)
-  assert.equal(first.inputMode, 'dictation')
-  assert.equal(first.draft.data.customer, 'ramesh')
-  assert.equal(first.draft.data.items[0].product, 'sugar')
-  assert.equal(first.draft.data.items[0].quantity, 2)
-  assert.equal(first.draft.data.items[0].unitPrice, 50)
-  assert.equal(first.totals.total, 100)
-  assert.equal(f.memory.row.status, 'dictation')
-  assert.equal(f.memory.row.config.engine, undefined)
-  assert.equal(f.memory.row.channel, '')
-  assert.equal(f.memory.row.clientUid, '')
-  assert.equal('localToolFallback' in f.memory.row.config, false)
-  assert.equal('settings' in f.memory.row.config, false)
-  assert.equal(f.memory.row.remoteId || null, null)
-  const replay = await send(
-    'Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo.',
-    undefined,
-    firstTurn,
-  )
-  assert.deepEqual(replay, JSON.parse(JSON.stringify(first)))
-  const second = await send('Ek kilo aata chaalis rupaye kilo.', first.sessionId)
-  assert.equal(second.draft.data.items.length, 2)
-  assert.equal(second.draft.data.items[1].product, 'flour')
-  assert.equal(second.totals.total, 140)
-  const revision = second.draft.revision
-  const saveRequest = await send('bill save karo', first.sessionId)
-  assert.equal(saveRequest.confirmationRequested, true)
-  assert.equal(saveRequest.saved, false)
-  assert.equal(f.memory.records.bills.length, 0)
-  await assert.rejects(
-    confirmDraft(user, first.sessionId, revision, 'do not save', undefined, f.store),
-    /Explicit confirmation/,
-  )
-  await assert.rejects(confirmDraft(user, first.sessionId, revision, 'हाँ', { total: 1 }, f.store))
-  assert.equal(f.memory.records.bills.length, 0)
-  const saved = await confirmDraft(user, first.sessionId, revision, 'हाँ', undefined, f.store)
-  assert.equal(saved.saved, true)
-  assert.equal(f.memory.records.bills.length, 1)
-  assert.equal(calculateBillAmounts(f.memory.records.bills[0].items).total, 140)
-  assert.equal(
-    (await confirmDraft(user, first.sessionId, revision, 'हाँ', undefined, f.store)).replayed,
-    true,
-  )
-  assert.equal(f.memory.records.bills.length, 1)
-})
-
-test('dictation updates quantity and price, applies discount, totals and cancels without a write', async () => {
-  const f = fixture()
-  f.memory.row.config = { inputMode: 'dictation' }
-  f.memory.row.status = 'dictation'
-  f.memory.records.products.push(
-    { id: 'sugar', shop: user.shop, name: 'Sugar', active: true, unit: 'kg', salePrice: 50 },
-    { id: 'flour', shop: user.shop, name: 'Flour', active: true, unit: 'kg', salePrice: 40 },
-  )
-  const send = (text: string) =>
-    dictationTurn(
-      user,
-      {
-        sessionId: f.memory.row.id,
-        requestId: randomUUID(),
-        turnId: randomUUID(),
-        text,
-      },
-      f.store,
-    ) as Promise<any>
-  const first = await send('बिल बनाओ १.२५ किलो चीनी ५० रुपये किलो और १ किलो आटा ४० रुपये किलो')
-  assert.equal(first.totals.total, 102.5)
-  const quantity = await send('chini 1.75 kg kar do')
-  assert.equal(quantity.draft.data.items[0].quantity, 1.75)
-  const price = await send('chini ka rate 40.25 kar do')
-  assert.equal(price.draft.data.items[0].unitPrice, 40.25)
-  const discounted = await send('discount 5.25')
-  assert.equal(discounted.draft.data.discount, 5.25)
-  const total = await send('calculate total')
-  assert.equal(total.totals.total, 105.1875)
-  const englishQuantity = await send('set sugar quantity to 0.5 kg')
-  assert.equal(englishQuantity.draft.data.items[0].quantity, 0.5)
-  const hindiQuantity = await send('चीनी की मात्रा डेढ़ किलो कर दो')
-  assert.equal(hindiQuantity.draft.data.items[0].quantity, 1.5)
-  const englishPrice = await send('set sugar price to 50.25')
-  assert.equal(englishPrice.draft.data.items[0].unitPrice, 50.25)
-  const removed = await send('remove flour from bill')
-  assert.equal(removed.draft.data.items.length, 1)
-  const cancelled = await send('cancel bill')
-  assert.equal(cancelled.draft, null)
-  assert.equal(f.memory.records.bills.length, 0)
-})
-
-test('dictation rejects cross-user contexts, live sessions, malformed amounts and unsafe fields', async () => {
-  const f = fixture(),
-    input = {
-      sessionId: f.memory.row.id,
-      requestId: randomUUID(),
-      turnId: randomUUID(),
-      text: 'bill banao',
-    }
-  await assert.rejects(dictationTurn(user, input, f.store), /separate dictation context/)
-  f.memory.row.config = { inputMode: 'dictation' }
-  f.memory.row.status = 'dictation'
-  await assert.rejects(dictationTurn({ ...user, id: 'other' }, input, f.store), /not found/)
-  await assert.rejects(dictationTurn({ ...user, shop: 'other-shop' }, input, f.store), /not found/)
-  for (const text of [
-    'bill banao 1..25 kg sugar',
-    'bill banao 1,25 kg sugar',
-    'bill banao -1.25 kg sugar',
-  ])
-    await assert.rejects(dictationTurn(user, { ...input, text }, f.store), /unambiguous decimal/)
-  await assert.rejects(dictationTurn(user, { ...input, shop: 'other-shop' }, f.store))
-  await assert.rejects(dictationTurn(user, { ...input, text: ' ' }, f.store))
-  await assert.rejects(dictationTurn(user, { ...input, text: 'x'.repeat(2001) }, f.store))
-  await assert.rejects(
-    dictationTurn(
-      user,
-      input,
-      f.store,
-      async () => ({ action: 'draft_bill', fields: { shop: 'other-shop' } }) as any,
-    ),
-  )
-  f.memory.row.expiresAt = new Date(0)
-  await assert.rejects(dictationTurn(user, input, f.store), /expired/)
-  assert.equal(f.memory.records.bills.length, 0)
-})
-
 test('localhost live voice accepts Hindi bill additions and the reported Hinglish save without bypassing confirmation', async () => {
   const { conversationTurn } = await import('../src/lib/voice/conversation')
   const f = fixture()
@@ -848,46 +645,6 @@ test('queued voice edits finish before save and a rejected turn does not strand 
   assert.equal(revision, 2)
 })
 
-test('dictation supports customer/product/expense/stock actions and test contexts still cannot save', async () => {
-  const f = fixture(),
-    requestId = randomUUID()
-  const send = (text: string, mode: 'shop' | 'test' = 'shop') =>
-    dictationTurn(
-      user,
-      {
-        requestId,
-        sessionId: f.memory.row.config.inputMode === 'dictation' ? f.memory.row.id : undefined,
-        turnId: randomUUID(),
-        text,
-        mode,
-      },
-      f.store,
-    ) as Promise<any>
-  const customer = await send('add customer Sita phone +919000000004')
-  assert.equal(customer.draft.resource, 'customers')
-  const saved = await confirmDraft(
-    user,
-    customer.sessionId,
-    customer.draft.revision,
-    'हाँ',
-    undefined,
-    f.store,
-  )
-  assert.equal(saved.resource, 'customers')
-  const product = await send('add product Salt sku SALT unit kg price 20 stock 4')
-  assert.equal(product.draft.resource, 'products')
-  await confirmDraft(user, product.sessionId, product.draft.revision, 'हाँ', undefined, f.store)
-  const stock = await send('remove stock 1 kg salt')
-  assert.equal(stock.draft.resource, 'inventory-movements')
-  await confirmDraft(user, stock.sessionId, stock.draft.revision, 'हाँ', undefined, f.store)
-  assert.equal((await send('200 rupees delivery ka kharcha')).draft.resource, 'expenses')
-  f.memory.row.mode = 'test'
-  await assert.rejects(
-    confirmDraft(user, f.memory.row.id, 1, 'हाँ', undefined, f.store),
-    /tests cannot modify/,
-  )
-})
-
 test('creating a missing customer preserves the bill and restores it after confirmation', async () => {
   const f = fixture()
   await f.command({ action: 'draft_bill', customerName: 'New customer' })
@@ -948,37 +705,6 @@ test('confirmation edits do not inject defaults over reviewed product fields', a
   const edited = applyDraftEdits(draft, { name: 'Brown Sugar' })
   assert.equal(edited.unit, 'kg')
   assert.equal(edited.stock, 20)
-})
-
-test('expired dictation reply cache cannot replay a previously applied command', async () => {
-  const f = fixture()
-  const requestId = randomUUID(),
-    turnId = randomUUID()
-  const first = (await dictationTurn(
-    user,
-    { requestId, turnId, text: 'add product Sugar sku SUG unit kg price 50 stock 20' },
-    f.store,
-  )) as any
-  for (let i = 0; i < 6; i++)
-    await dictationTurn(
-      user,
-      { requestId, sessionId: first.sessionId, turnId: randomUUID(), text: 'calculate total' },
-      f.store,
-      async () => commandSchema.parse({ action: 'get_bill_total' }),
-    )
-  await assert.rejects(
-    dictationTurn(
-      user,
-      {
-        requestId,
-        sessionId: first.sessionId,
-        turnId,
-        text: 'add product Sugar sku SUG unit kg price 50 stock 20',
-      },
-      f.store,
-    ),
-    /already processed/,
-  )
 })
 
 test('expense follow-up preserves the reviewed payment method and category', async () => {
@@ -1076,4 +802,39 @@ test('rate-only follow-ups ask for missing or ambiguous products and reject inco
   assert.match(textCommand('1..25 रुपये किलो', f.context).response!, /कीमत स्पष्ट/)
   const spoken = textCommand('चालीस रुपये किलो', f.context)
   assert.equal(spoken.items[0].unitPrice, 40)
+})
+
+test('asking whose bill was saved reads the persisted invoice without starting another draft', async () => {
+  const { textCommand } = await import('../src/lib/voice/text-command')
+  const f = fixture()
+  f.memory.records.bills.push({
+    id: 'saved-bill',
+    shop: user.shop,
+    invoiceNumber: 'DKN-000004',
+    customerName: 'Ramesh',
+    total: 100,
+  })
+  f.context.lastSaved = { resource: 'bills', recordId: 'saved-bill', message: 'Saved' }
+  for (const text of [
+    'किसके नाम से बिल बनाया?',
+    'kiske naam se bill banaya',
+    'Who was the bill made for?',
+  ]) {
+    const command = textCommand(text, f.context)
+    assert.equal(command.action, 'get_bill_summary')
+    const result = await f.command(command)
+    assert.match(result.response, /Ramesh/)
+    assert.match(result.response, /DKN-000004/)
+    assert.equal(f.context.draft, undefined)
+    assert.equal(f.context.revision, 0)
+    assert.equal(f.memory.records.bills.length, 1)
+  }
+  f.context.lastSaved.recordId = 'foreign-bill'
+  f.memory.records.bills.push({
+    id: 'foreign-bill',
+    shop: 'another-shop',
+    customerName: 'Other tenant',
+    total: 999,
+  })
+  await assert.rejects(f.command({ action: 'get_bill_summary', query: 'last' }), /not found/i)
 })

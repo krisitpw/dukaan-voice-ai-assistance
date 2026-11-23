@@ -30,6 +30,7 @@ export const commandSchema = z
       'apply_bill_discount',
       'remove_bill_discount',
       'get_bill_total',
+      'get_bill_summary',
       'clear_bill',
       'draft_expense',
       'draft_payment',
@@ -187,9 +188,17 @@ export async function runCommand(
   if (
     context.draft?.resource === 'bills' &&
     context.draft.operation === 'update' &&
-    !['chat', 'report', 'stock', 'dues', 'low_stock', 'search_customer', 'search_product'].includes(
-      input.action,
-    )
+    ![
+      'chat',
+      'report',
+      'stock',
+      'dues',
+      'low_stock',
+      'search_customer',
+      'search_product',
+      'get_bill_total',
+      'get_bill_summary',
+    ].includes(input.action)
   )
     return {
       response:
@@ -263,6 +272,39 @@ export async function runCommand(
     }
     context.draft = draft
     return { response: draft.summary, draft }
+  }
+  if (input.action === 'get_bill_summary') {
+    if (input.query !== 'last' && currentBill) {
+      const { total } = calculateBillAmounts(
+        (currentBill.data.items || []) as any[],
+        Number(currentBill.data.discount || 0),
+      )
+      return {
+        response: `अभी का ड्राफ्ट ${currentBill.data.customerName || 'वॉक-इन ग्राहक'} के लिए है। कुल ${money(total)}। यह अभी सेव नहीं हुआ है।`,
+        draft: currentBill,
+      }
+    }
+    if (context.lastSaved?.resource !== 'bills')
+      return {
+        response: 'इस बातचीत में अभी किसी बिल के सेव होने की जानकारी नहीं है।',
+        draft: context.draft,
+      }
+    const bill = await store.findByID({
+      collection: 'bills',
+      id: context.lastSaved.recordId,
+      user,
+      overrideAccess: false,
+      depth: 1,
+    })
+    const customerName =
+      bill.customerName ||
+      (typeof bill.customer === 'object' ? bill.customer?.name : null) ||
+      'वॉक-इन ग्राहक'
+    return {
+      response: `बिल ${bill.invoiceNumber || ''} ${customerName} के नाम से बना है। कुल ${money(Number(bill.total || 0))}।`,
+      data: { billId: bill.id, invoiceNumber: bill.invoiceNumber, customerName, total: bill.total },
+      draft: context.draft,
+    }
   }
   if (input.action === 'get_bill_total') {
     if (!currentBill) return { response: 'अभी कोई बिल तैयार नहीं है। किस ग्राहक का बिल बनाना है?' }

@@ -88,6 +88,7 @@ export async function executeAgoraTool(
         'search_customer',
         'search_product',
         'get_bill_total',
+        'get_bill_summary',
       ].includes(body.arguments.action)
       if (body.draftRevision !== context.revision && !readOnly)
         throw new ApiError(

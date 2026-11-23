@@ -1,5 +1,7 @@
 # Agora + Murf command-center dependency audit
 
+> Historical implementation report: the Wispr-compatible dictation module was subsequently removed at the user’s request. See [the removal report](WISPR_REMOVAL.md) for current behavior; earlier dictation references below describe the previous version.
+
 ## Audit before edits
 
 The embedded shop already initializes Agora; the separate comparison page initializes Sarvam intentionally. Agora settings constrain ARES, managed OpenAI and Murf Falcon. Startup checks Agora transport and Murf integration/secret provisioning, not standalone OpenAI or Sarvam credentials. The active runtime remains Next.js/Better Auth/MySQL.

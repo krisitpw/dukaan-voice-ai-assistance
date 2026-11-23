@@ -267,25 +267,15 @@ test('strict engine configurations cannot accept copied provider credentials or 
   assert.throws(() => agoraEngineSchema.parse({ ...murfAgora, ttsProvider: 'openai' }))
 })
 
-test('dictation reuses the minimal avatar and bill panel with a genuine text field and no recording control', () => {
-  const live = renderToStaticMarkup(<VoiceAITest embedded />)
-  assert.match(live, /Live AI Voice/)
-  assert.match(live, /Voice Dictation/)
-  const html = renderToStaticMarkup(<VoiceAITest embedded initialInputMode="dictation" />)
-  assert.match(html, /Dukaan AI assistant avatar/)
-  assert.match(html, /aria-label="Create bill"/)
-  assert.match(html, /<textarea[^>]*id="dictation-command"/)
-  assert.match(html, /maxLength="2000"/)
-  assert.match(html, /official Wispr Flow keyboard, bubble or desktop shortcut/)
-  assert.match(html, /Process command/)
-  assert.match(html, />Clear</)
-  assert.match(html, /Submitted text/)
+test('shop voice exposes live controls without the retired dictation mode or form', () => {
+  const html = renderToStaticMarkup(<VoiceAITest embedded />)
+  assert.match(html, /Live AI Voice|Live conversation controls/)
+  assert.match(html, /Dukaan AI assistant avatar|aria-label="Create bill"/)
   assert.doesNotMatch(
     html,
-    /Start voice assistant|voice-microphone|transcript-wave|सुन रहा हूँ|Wispr is recording|Wispr is transcribing/,
+    /Wispr|Voice Dictation|dictation-command|Process command|Submitted text|Voice input mode/,
   )
-  assert.equal((html.match(/aria-label="Create bill"/g) || []).length, 1)
-  assert.match(html, /Review the draft and press Save to confirm/)
+  assert.match(html, /Mute conversation|Close conversation/)
 })
 
 test('an empty live bill explains what to say instead of showing the raw schema error', () => {

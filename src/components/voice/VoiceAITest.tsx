@@ -68,7 +68,6 @@ export default function VoiceAITest({
   visible = true,
   onNavigate,
   onRecordsChanged,
-  initialInputMode = 'live',
   onControlsChange,
 }: {
   embedded?: boolean
@@ -77,111 +76,8 @@ export default function VoiceAITest({
   visible?: boolean
   onNavigate?: (screen: VoiceScreen, id?: string) => void
   onRecordsChanged?: () => void
-  initialInputMode?: 'live' | 'dictation'
   onControlsChange?: (controls: VoiceNavControls | null) => void
 }) {
-  const [inputMode, setInputMode] = useState<'live' | 'dictation'>(initialInputMode)
-  const [dictationText, setDictationText] = useState('')
-  const [dictationDraft, setDictationDraft] = useState<Draft | null>(null)
-  const [dictationId, setDictationId] = useState<string | undefined>()
-  const [dictationBusy, setDictationBusy] = useState(false)
-  const [dictationError, setDictationError] = useState('')
-  const [dictationMessages, setDictationMessages] = useState<Message[]>([])
-  const dictationRequest = useRef<string | null>(null)
-  const dictationPendingTurn = useRef<{ text: string; turnId: string } | null>(null)
-  const dictationLock = useRef(false)
-  async function processDictation() {
-    const command = dictationText.trim()
-    if (!command || dictationLock.current) return
-    dictationLock.current = true
-    setDictationBusy(true)
-    setDictationError('')
-    dictationRequest.current ||= crypto.randomUUID()
-    if (dictationPendingTurn.current?.text !== command)
-      dictationPendingTurn.current = { text: command, turnId: crypto.randomUUID() }
-    try {
-      const result = await shopAPI('/app-api/dictation/turn', {
-        sessionId: dictationId,
-        requestId: dictationRequest.current,
-        turnId: dictationPendingTurn.current!.turnId,
-        text: command,
-      })
-      if (!alive.current) return
-      if (result.deliveryBillId) setDeliveryBillId(result.deliveryBillId)
-      if (!result.deliveryBillId && result.navigation && typeof result.navigation === 'object')
-        onNavigate?.(result.navigation.screen, result.navigation.id)
-      setDictationId(result.sessionId)
-      setDictationDraft(result.draft || null)
-      setDictationMessages((previous) => [
-        ...previous.slice(-18),
-        { role: 'user', text: command },
-        {
-          role: 'assistant',
-          text: result.confirmationRequested
-            ? `${result.response} Review the draft and press Save to confirm. Nothing has been saved.`
-            : result.response,
-        },
-      ])
-      dictationPendingTurn.current = null
-    } catch (failure) {
-      if (alive.current) setDictationError((failure as Error).message)
-    } finally {
-      dictationLock.current = false
-      if (alive.current) setDictationBusy(false)
-    }
-  }
-  async function saveDictation(values?: BillEditorValues | Record<string, unknown>) {
-    if (!dictationId || !dictationDraft || dictationLock.current) return
-    dictationLock.current = true
-    setDictationBusy(true)
-    setDictationError('')
-    try {
-      const result = await shopAPI('/app-api/voice/conversation/confirm', {
-        sessionId: dictationId,
-        revision: dictationDraft.revision,
-        confirmation: 'हाँ',
-        ...(values ? { edits: values } : {}),
-      })
-      if (!alive.current) return
-      setDictationDraft(result.draft || null)
-      setDictationMessages((previous) => [
-        ...previous,
-        { role: 'assistant', text: result.message || 'Saved. No duplicate was created.' },
-      ])
-      onRecordsChanged?.()
-      if (result.resource === 'bills') onBill?.(result.recordId)
-    } catch (failure) {
-      if (alive.current) setDictationError((failure as Error).message)
-      if (values) throw failure // BillEditor retains form values on rejection.
-    } finally {
-      dictationLock.current = false
-      if (alive.current) setDictationBusy(false)
-    }
-  }
-  async function cancelDictation() {
-    if (!dictationId || !dictationDraft || dictationLock.current) return
-    dictationLock.current = true
-    setDictationBusy(true)
-    setDictationError('')
-    try {
-      const result = await shopAPI(
-        '/app-api/voice/conversation/draft',
-        {
-          sessionId: dictationId,
-          revision: dictationDraft.revision,
-        },
-        'DELETE',
-      )
-      if (!alive.current) return
-      setDictationDraft(result.draft || null)
-      setDictationMessages((previous) => [...previous, { role: 'assistant', text: result.message }])
-    } catch (failure) {
-      if (alive.current) setDictationError((failure as Error).message)
-    } finally {
-      dictationLock.current = false
-      if (alive.current) setDictationBusy(false)
-    }
-  }
   const [engines, setEngines] = useState<Engines | null>(null),
     [engine, setEngine] = useState<VoiceEngine>(embedded ? 'agora' : 'sarvam'),
     [sarvam, setSarvam] = useState(defaultSarvamEngine),
@@ -228,6 +124,7 @@ export default function VoiceAITest({
     commandQueue = useRef(createVoiceCommandQueue()),
     rtc = useRef<RTCHandle | null>(null),
     rtcAbort = useRef<AbortController | null>(null),
+    reconnectingClient = useRef(false),
     recorder = useRef<Awaited<ReturnType<typeof browserRecorder>> | null>(null),
     micPending = useRef(false),
     audioAbort = useRef<AbortController | null>(null),
@@ -524,6 +421,31 @@ export default function VoiceAITest({
         setError((e as Error).message)
         setStatus('Local command failed · draft preserved')
       }
+    }
+  }
+  async function retryVoice() {
+    if (busy || reconnectingClient.current) return
+    const current = active.current
+    if (!current || current.engine !== 'agora' || clientConnected) {
+      await refresh()
+      return
+    }
+    reconnectingClient.current = true
+    try {
+      // Replace only browser transport; preserve the server session, draft and usage reservation.
+      epoch.current++
+      rtcAbort.current?.abort()
+      await rtc.current?.leave()
+      rtc.current = null
+      active.current = null
+      setSession(null)
+      setClientConnected(false)
+      setRecoverSessionId(current.sessionId)
+      await start('agora', undefined, current.sessionId)
+    } catch {
+      setError('Reconnect failed. Your draft is safe; try again when the network is available.')
+    } finally {
+      reconnectingClient.current = false
     }
   }
   async function listen() {
@@ -1210,29 +1132,22 @@ export default function VoiceAITest({
       disabled:
         busy ||
         muting ||
-        (inputMode === 'live' &&
-          !session &&
-          (!engines || (!recoverSessionId && (issues.length > 0 || usageLimited)))),
+        (!session && (!engines || (!recoverSessionId && (issues.length > 0 || usageLimited)))),
       active: Boolean(session),
       muted,
-      label:
-        inputMode === 'dictation'
-          ? 'Focus dictation command'
-          : session
-            ? muted
-              ? 'Unmute conversation'
-              : 'Mute conversation'
-            : 'Start voice assistant',
+      label: session
+        ? muted
+          ? 'Unmute conversation'
+          : 'Mute conversation'
+        : 'Start voice assistant',
       primary: () => {
-        if (inputMode === 'dictation') document.getElementById('dictation-command')?.focus()
-        else if (session) void toggleMute()
+        if (session) void toggleMute()
         else void start(engine, undefined, recoverSessionId || undefined)
       },
     })
   }, [
     embedded,
     onControlsChange,
-    inputMode,
     busy,
     muting,
     session,
@@ -1246,11 +1161,8 @@ export default function VoiceAITest({
     mode,
   ])
   useEffect(() => () => onControlsChange?.(null), [onControlsChange])
-  const dictating = inputMode === 'dictation'
-  const dictationPanels = conversationPanels([], undefined, dictationMessages)
-  const displayedReply = dictating
-    ? dictationPanels.response
-    : assistantReply || panelContent.response || latestAgentTranscript || latestAssistantMessage
+  const displayedReply =
+    assistantReply || panelContent.response || latestAgentTranscript || latestAssistantMessage
   if (embedded && !visible) {
     if (!session && !busy) return null
     return (
@@ -1294,64 +1206,40 @@ export default function VoiceAITest({
     )
   }
   if (embedded) {
-    const displayedDraft = dictating ? dictationDraft : draft
+    const displayedDraft = draft
     return (
       <main className="voice-reference-screen">
+        <h1 className="sr-only">Live AI Voice</h1>
         <div
-          className="mx-auto mb-4 flex max-w-lg justify-center gap-2"
-          role="group"
-          aria-label="Voice input mode"
+          className="mb-3 flex items-center justify-center gap-2"
+          aria-label="Live conversation controls"
         >
-          {(['live', 'dictation'] as const).map((value) => (
-            <button
-              type="button"
-              key={value}
-              aria-pressed={inputMode === value}
-              disabled={busy || dictationBusy || (value !== inputMode && Boolean(session))}
-              onClick={() => setInputMode(value)}
-              className={`rounded-full border px-4 py-2 text-sm disabled:opacity-50 ${inputMode === value ? 'border-green-700 bg-green-50 text-green-800' : 'border-slate-200 bg-white text-slate-600'}`}
-            >
-              {value === 'live' ? 'Live AI Voice' : 'Voice Dictation'}
-            </button>
-          ))}
-        </div>
-        {!dictating && (
-          <div
-            className="mb-3 flex items-center justify-center gap-2"
-            aria-label="Live conversation controls"
+          <button
+            type="button"
+            aria-label={muted ? 'Unmute conversation' : 'Mute conversation'}
+            aria-pressed={muted}
+            title={muted ? 'Unmute conversation' : 'Mute conversation'}
+            disabled={!session || busy || muting}
+            onClick={() => void toggleMute()}
+            className="grid size-11 place-items-center rounded-full border border-green-200 bg-white text-green-800 disabled:opacity-40"
           >
-            <button
-              type="button"
-              aria-label={muted ? 'Unmute conversation' : 'Mute conversation'}
-              aria-pressed={muted}
-              title={muted ? 'Unmute conversation' : 'Mute conversation'}
-              disabled={!session || busy || muting}
-              onClick={() => void toggleMute()}
-              className="grid size-11 place-items-center rounded-full border border-green-200 bg-white text-green-800 disabled:opacity-40"
-            >
-              <Icon name={muted ? 'mic' : 'mic-off'} size={21} />
-            </button>
-            <button
-              type="button"
-              aria-label="Close conversation"
-              title="Close conversation"
-              disabled={!session || busy}
-              onClick={() => void end(false)}
-              className="grid size-11 place-items-center rounded-full border border-slate-200 bg-white text-red-600 disabled:opacity-40"
-            >
-              ×
-            </button>
-          </div>
-        )}
-        {session && (
-          <p className="mb-3 text-center text-xs text-slate-500">
-            Close the live conversation to switch input modes.
-          </p>
-        )}
+            <Icon name={muted ? 'mic' : 'mic-off'} size={21} />
+          </button>
+          <button
+            type="button"
+            aria-label="Close conversation"
+            title="Close conversation"
+            disabled={!session || busy}
+            onClick={() => void end(false)}
+            className="grid size-11 place-items-center rounded-full border border-slate-200 bg-white text-red-600 disabled:opacity-40"
+          >
+            ×
+          </button>
+        </div>
         <div className="voice-reference-grid">
           <section className="voice-assistant-column" aria-label="Dukaan AI voice assistant">
             <div className="voice-avatar-stage">
-              <AIAvatar state={dictating ? (dictationBusy ? 'thinking' : 'idle') : avatarState} />
+              <AIAvatar state={avatarState} />
               <h2
                 aria-live="polite"
                 aria-atomic="true"
@@ -1366,11 +1254,10 @@ export default function VoiceAITest({
               </h2>
             </div>
             <LiveTranscript
-              items={dictating ? dictationPanels.users : shopkeeperTranscripts}
-              inputMode={dictating ? 'dictation' : 'live'}
+              items={shopkeeperTranscripts}
               localUid={localUid}
-              listening={!dictating && liveReady && !muted}
-              paused={!dictating && muted}
+              listening={liveReady && !muted}
+              paused={muted}
               compact
             />
           </section>
@@ -1394,7 +1281,7 @@ export default function VoiceAITest({
                 <button
                   type="button"
                   className="min-h-10 px-2 text-xs text-red-600"
-                  onClick={() => void (dictating ? cancelDictation() : cancelDraftTask())}
+                  onClick={() => void cancelDraftTask()}
                 >
                   ड्राफ्ट रद्द करें
                 </button>
@@ -1402,26 +1289,20 @@ export default function VoiceAITest({
               <p className="mb-4 text-xs text-slate-600">{displayedDraft.summary}</p>
               <DraftReview
                 draft={displayedDraft}
-                test={!dictating && mode === 'test'}
-                disabled={dictating ? !dictationId || dictationBusy : !session}
-                onConfirm={(edits) =>
-                  dictating ? saveDictation(edits) : confirm('हाँ', edits, displayedDraft)
-                }
+                test={mode === 'test'}
+                disabled={!session}
+                onConfirm={(edits) => confirm('हाँ', edits, displayedDraft)}
               />
             </aside>
           ) : (
             <VoiceBillPanel
               draft={displayedDraft}
-              sessionId={dictating ? dictationId : session?.sessionId}
-              active={!dictating && Boolean(session)}
-              busy={dictating ? dictationBusy : busy}
-              canSave={dictating ? Boolean(dictationId) : Boolean(session)}
-              onCancel={() => void (dictating ? cancelDictation() : cancelDraftTask())}
+              sessionId={session?.sessionId}
+              active={Boolean(session)}
+              busy={busy}
+              canSave={Boolean(session)}
+              onCancel={() => void cancelDraftTask()}
               onSave={async (values) => {
-                if (dictating) {
-                  await saveDictation(values)
-                  return
-                }
                 if (!draft) return
                 await confirm('हाँ', values as unknown as Record<string, unknown>, draft)
               }}
@@ -1431,140 +1312,81 @@ export default function VoiceAITest({
             className="col-span-full flex min-w-0 flex-col items-center gap-3"
             aria-label="Voice controls"
           >
-            {dictating ? (
-              <form
-                className="mx-auto w-full max-w-xl space-y-3 rounded-2xl border border-slate-200 bg-white p-4"
-                aria-label="Voice dictation command"
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  void processDictation()
-                }}
-              >
-                <label
-                  className="block text-sm font-semibold text-slate-700"
-                  htmlFor="dictation-command"
-                >
-                  Shop command
-                </label>
-                <p id="dictation-help" className="text-xs leading-relaxed text-slate-500">
-                  Focus this field, then use the official Wispr Flow keyboard, bubble or desktop
-                  shortcut. You can also type or paste. Dictation runs in the external app; Dukaan
-                  processes only the text you submit.
-                </p>
-                <textarea
-                  id="dictation-command"
-                  value={dictationText}
-                  maxLength={2000}
-                  rows={4}
-                  aria-describedby="dictation-help"
-                  className={input}
-                  disabled={dictationBusy}
-                  placeholder="Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo."
-                  onChange={(event) => setDictationText(event.target.value)}
-                />
-                <p className="text-xs text-slate-500">
-                  Hindi · Hinglish · English. Review the draft and press Save to confirm.
-                </p>
-                <ErrorBox error={dictationError} />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    className={secondaryButton}
-                    disabled={dictationBusy || !dictationText}
-                    onClick={() => setDictationText('')}
-                  >
-                    Clear
-                  </button>
-                  <button
-                    type="submit"
-                    className={button}
-                    disabled={dictationBusy || !dictationText.trim()}
-                  >
-                    {dictationBusy ? 'Processing…' : 'Process command'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <>
-                {!session && recoverSessionId && (
-                  <SessionRecoveryNotice
-                    busy={busy}
-                    onReconnect={() => void start(engine, undefined, recoverSessionId)}
-                    onClose={() => void closePreviousSession()}
-                  />
-                )}
-                {error && (
-                  <div className="voice-error-message max-w-xl" role="alert">
-                    <span>
-                      {usageLimited && <b className="mb-1 block">Subscription allowance reached</b>}
-                      {error}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={usageLimited ? () => setPlanOpen(true) : () => void refresh()}
-                    >
-                      {usageLimited ? 'View plan' : 'Retry'}
-                    </button>
-                  </div>
-                )}
-                {issues.length > 0 && (
-                  <div className="voice-setup-message">
-                    <span>Voice assistant setup needs attention.</span>
-                    <a href="/superadmin" target="_blank" rel="noreferrer">
-                      Ask administrator
-                    </a>
-                    <button type="button" onClick={() => void refresh()}>
-                      Refresh
-                    </button>
-                  </div>
-                )}
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    className="grid size-11 place-items-center rounded-full border border-white bg-white text-slate-600 shadow-md disabled:opacity-40"
-                    aria-label="Type a bill manually"
-                    title={
-                      session || draft
-                        ? 'Finish the current voice task first'
-                        : 'Type a bill manually'
-                    }
-                    onClick={() => setManualBill(true)}
-                    disabled={busy || Boolean(session) || Boolean(draft)}
-                  >
-                    <svg
-                      width="21"
-                      height="21"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.6"
-                      aria-hidden="true"
-                    >
-                      <rect x="2" y="5" width="20" height="14" rx="3" />
-                      <path d="M5 9h2m3 0h1m3 0h1m3 0h1M5 12h2m3 0h1m3 0h1m3 0h1M7 15h10" />
-                    </svg>
-                  </button>
-                </div>
-                {!session && (
-                  <p className="text-center text-xs text-slate-500">
-                    Use the Voice button in the bottom bar to start.
-                  </p>
-                )}
-                <div className="sr-only" role="status">
-                  {busy
-                    ? 'Connecting…'
-                    : session
-                      ? muted
-                        ? 'Microphone paused'
-                        : status
-                      : completed
-                        ? 'Bill completed'
-                        : engines
-                          ? 'Ready'
-                          : 'Connecting to your shop…'}
-                </div>
-              </>
+            {!session && recoverSessionId && (
+              <SessionRecoveryNotice
+                busy={busy}
+                onReconnect={() => void start(engine, undefined, recoverSessionId)}
+                onClose={() => void closePreviousSession()}
+              />
             )}
+            {error && (
+              <div className="voice-error-message max-w-xl" role="alert">
+                <span>
+                  {usageLimited && <b className="mb-1 block">Subscription allowance reached</b>}
+                  {error}
+                </span>
+                <button
+                  type="button"
+                  onClick={usageLimited ? () => setPlanOpen(true) : () => void retryVoice()}
+                >
+                  {usageLimited ? 'View plan' : 'Retry'}
+                </button>
+              </div>
+            )}
+            {issues.length > 0 && (
+              <div className="voice-setup-message">
+                <span>Voice assistant setup needs attention.</span>
+                <a href="/superadmin" target="_blank" rel="noreferrer">
+                  Ask administrator
+                </a>
+                <button type="button" onClick={() => void refresh()}>
+                  Refresh
+                </button>
+              </div>
+            )}
+            <div className="flex justify-center">
+              <button
+                type="button"
+                className="grid size-11 place-items-center rounded-full border border-white bg-white text-slate-600 shadow-md disabled:opacity-40"
+                aria-label="Type a bill manually"
+                title={
+                  session || draft ? 'Finish the current voice task first' : 'Type a bill manually'
+                }
+                onClick={() => setManualBill(true)}
+                disabled={busy || Boolean(session) || Boolean(draft)}
+              >
+                <svg
+                  width="21"
+                  height="21"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  aria-hidden="true"
+                >
+                  <rect x="2" y="5" width="20" height="14" rx="3" />
+                  <path d="M5 9h2m3 0h1m3 0h1m3 0h1M5 12h2m3 0h1m3 0h1m3 0h1M7 15h10" />
+                </svg>
+              </button>
+            </div>
+            {!session && (
+              <p className="text-center text-xs text-slate-500">
+                Use the Voice button in the bottom bar to start.
+              </p>
+            )}
+            <div className="sr-only" role="status">
+              {busy
+                ? 'Connecting…'
+                : session
+                  ? muted
+                    ? 'Microphone paused'
+                    : status
+                  : completed
+                    ? 'Bill completed'
+                    : engines
+                      ? 'Ready'
+                      : 'Connecting to your shop…'}
+            </div>
           </section>
         </div>
         {deliveryBillId && (
@@ -1639,7 +1461,7 @@ export default function VoiceAITest({
               </p>
             </section>
           )}
-          {!embedded && <ErrorBox error={error} retry={() => void refresh()} />}
+          {!embedded && <ErrorBox error={error} retry={() => void retryVoice()} />}
           {!embedded && !session && recoverSessionId && (
             <SessionRecoveryNotice
               busy={busy}

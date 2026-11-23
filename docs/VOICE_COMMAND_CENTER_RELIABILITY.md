@@ -1,5 +1,7 @@
 # Voice Command Center reliability repair
 
+> Historical implementation report: the Wispr-compatible dictation module was subsequently removed at the user’s request. See [the removal report](WISPR_REMOVAL.md) for current behavior; earlier dictation references below describe the previous version.
+
 ## Audit before application changes
 
 Active runtime: standalone Next.js, Better Auth and MySQL/MariaDB. Payload types are retained as existing TypeScript contracts; legacy Payload is not the active business database. No runtime migration to Payload/Prisma is planned.

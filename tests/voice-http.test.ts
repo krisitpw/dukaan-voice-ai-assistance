@@ -9,7 +9,8 @@ import { writeFile } from 'node:fs/promises'
 import { getStore } from '../src/lib/mysql/store'
 import { getPool } from '../src/lib/mysql/database'
 import { saveProviderCredentials } from '../src/lib/provider-credentials'
-import { dictationTurn } from '../src/lib/voice/dictation'
+import { conversationTurn } from '../src/lib/voice/conversation'
+import { startVoiceSession, stopVoiceSession } from '../src/lib/voice/sessions'
 import { confirmDraft } from '../src/lib/voice/repository'
 import { calculateBillAmounts } from '../src/lib/bill-calculations'
 import { confirmInvoiceDelivery } from '../src/lib/invoice-delivery'
@@ -34,6 +35,7 @@ async function request(path: string, body?: unknown, cookie = '', method = body 
 }
 test('authenticated HTTP command persistence, isolation, recovery and reviewed invoice delivery', async () => {
   const store = await getStore()
+  let fixtureUser: VoiceUser | undefined, fixtureSessionId: string | undefined
   try {
     const plan = await store.create({
       collection: 'plans',
@@ -82,16 +84,95 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       depth: 0,
     })
     const user = { ...owner, collection: 'users' } as VoiceUser
-    let sessionId: string | undefined
-    const requestId = randomUUID()
+    fixtureUser = user
+    // Exercise the real startup/lifecycle service; only official provider HTTP is mocked.
+    const providerAdmin = randomUUID()
+    await store.createProfile('superadmins', providerAdmin, {
+      name: 'Disposable voice admin',
+      email: `${providerAdmin}@example.invalid`,
+      active: true,
+    })
+    await store.transaction(async (tx) => {
+      await saveProviderCredentials(
+        'agora',
+        { AGORA_APP_ID: '1'.repeat(32), AGORA_APP_CERTIFICATE: '2'.repeat(32) },
+        providerAdmin,
+        tx.getTransactionConnection(),
+      )
+      await saveProviderCredentials(
+        'murf',
+        { MURF_API_KEY: 'synthetic-http-murf-key' },
+        providerAdmin,
+        tx.getTransactionConnection(),
+      )
+    })
+    await store.create({
+      collection: 'platform-integrations',
+      overrideAccess: true,
+      data: {
+        provider: 'agora',
+        capability: 'transport',
+        model: '',
+        enabled: true,
+        isDefault: true,
+      },
+    })
+    await store.create({
+      collection: 'platform-integrations',
+      overrideAccess: true,
+      data: {
+        provider: 'murf',
+        capability: 'tts',
+        model: 'FALCON',
+        enabled: true,
+        isDefault: true,
+        voiceId: 'Namrita',
+        locale: 'hi-IN',
+      },
+    })
+    const oldOrigin = process.env.APP_PUBLIC_URL,
+      oldMode = process.env.NODE_ENV
+    let sessionId: string
+    try {
+      process.env.APP_PUBLIC_URL = base
+      Object.assign(process.env, { NODE_ENV: 'development' })
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input)),
+          method = init?.method || 'GET'
+        assert(
+          ['api.agora.io', 'preview.ai.agora.io'].includes(url.hostname),
+          'Unexpected provider request',
+        )
+        if (url.pathname.includes('/secrets'))
+          return method === 'GET'
+            ? Response.json({ reason: 'ResourceNotFound' }, { status: 404 })
+            : Response.json({ name: 'dukaan_dost_voice' })
+        return Response.json({ agent_session_id: 'b'.repeat(32), status: 'STARTING', create_ts: 1 })
+      }
+      const session = await startVoiceSession(user, {
+        engine: 'agora',
+        mode: 'shop',
+        language: 'hi',
+        requestId: randomUUID(),
+      })
+      assert.equal(session.engine, 'agora')
+      assert.equal(session.localToolFallback, true)
+      sessionId = session.sessionId
+      fixtureSessionId = sessionId
+    } finally {
+      globalThis.fetch = httpFetch
+      if (oldOrigin === undefined) delete process.env.APP_PUBLIC_URL
+      else process.env.APP_PUBLIC_URL = oldOrigin
+      if (oldMode === undefined) Reflect.deleteProperty(process.env, 'NODE_ENV')
+      else Object.assign(process.env, { NODE_ENV: oldMode })
+    }
     async function command(text: string) {
       const value = await request(
-        '/app-api/dictation/turn',
-        { sessionId, requestId, turnId: randomUUID(), text },
+        '/app-api/voice/conversation/turn',
+        { sessionId, turnId: randomUUID(), text },
         first.cookie,
       )
       assert.equal(value.response.status, 200, JSON.stringify(value.data))
-      sessionId = value.data.sessionId
       checks++
       return value.data
     }
@@ -117,10 +198,17 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       'bills',
       JSON.stringify({ response: added.response, resource: added.draft?.resource }),
     )
-    assert.equal(added.totals.total, 100)
+    assert.equal(
+      calculateBillAmounts(added.draft.data.items, added.draft.data.discount || 0).total,
+      100,
+    )
     const rateCorrection = await command('40 रुपये किलो।')
     assert.equal(rateCorrection.draft.data.items[0].unitPrice, 40)
-    assert.equal(rateCorrection.totals.total, 80)
+    assert.equal(
+      calculateBillAmounts(rateCorrection.draft.data.items, rateCorrection.draft.data.discount || 0)
+        .total,
+      80,
+    )
     assert.equal(rateCorrection.saved, false)
     assert.equal(
       (await store.count({ collection: 'bills', user, overrideAccess: false })).totalDocs,
@@ -128,7 +216,10 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     )
     checks++
     added = await command('50 rupees per kg')
-    assert.equal(added.totals.total, 100)
+    assert.equal(
+      calculateBillAmounts(added.draft.data.items, added.draft.data.discount || 0).total,
+      100,
+    )
 
     const saved = await confirm(added.draft)
     const replay = await request(
@@ -158,18 +249,33 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     })
     assert.equal(bill.total, 100)
     assert.equal(bill.customer, customerId)
+    const savedSummary = await command('किसके नाम से बिल बनाया?')
+    assert.match(savedSummary.response, /ramesh/i)
+    assert.equal(savedSummary.draft, null)
+    assert.equal(
+      (await store.count({ collection: 'bills', user, overrideAccess: false })).totalDocs,
+      1,
+    )
+    checks++
     const cross = await request(`/app-api/data/products/${productId}`, undefined, second.cookie)
     assert.equal(cross.response.status, 404)
     checks++
     const crossContext = await request(
-      '/app-api/dictation/turn',
-      { sessionId, requestId: randomUUID(), turnId: randomUUID(), text: 'bill banao' },
+      '/app-api/voice/conversation/turn',
+      { sessionId, turnId: randomUUID(), text: 'bill banao' },
       second.cookie,
     )
     assert.equal(crossContext.response.status, 404)
     checks++
-    const noAuth = await request('/app-api/dictation/turn', {})
+    const noAuth = await request('/app-api/voice/conversation/turn', {})
     assert.equal(noAuth.response.status, 401)
+    checks++
+    const retired = await httpFetch(base + '/app-api/dictation/turn', {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(retired.status, 404)
     checks++
     const actor = randomUUID()
     await store.createProfile('superadmins', actor, {
@@ -508,9 +614,9 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       ['3.5', 3.5],
     ] as const) {
       const phrase = expression === '500 gram' ? expression : `${expression} kilo`
-      const result = (await dictationTurn(
+      const result = (await conversationTurn(
         user,
-        { sessionId, requestId, turnId: randomUUID(), text: `bill banao ${phrase} chini` },
+        { sessionId, turnId: randomUUID(), text: `bill banao ${phrase} chini` },
         store,
       )) as any
       assert.equal(result.draft.data.items[0].quantity, quantity)
@@ -617,6 +723,8 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     console.log('HTTP_ACCEPTANCE', JSON.stringify(values))
   } finally {
     globalThis.fetch = httpFetch
+    if (fixtureUser && fixtureSessionId)
+      await stopVoiceSession(fixtureUser, fixtureSessionId, true, false, true)
     await getPool().end()
   }
 })

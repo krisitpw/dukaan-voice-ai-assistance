@@ -1,5 +1,7 @@
 # Voice response and control repair
 
+> Historical implementation report: the Wispr-compatible dictation module was subsequently removed at the user’s request. See [the removal report](WISPR_REMOVAL.md) for current behavior; earlier dictation references below describe the previous version.
+
 ## Root causes
 
 The embedded screen kept a fixed greeting above the avatar and displayed actual responses in a second card. Its floating microphone row duplicated the bottom navigation Voice icon. The bottom icon only navigated; it could not control the existing voice session. A rate-only final transcript such as `40 रुपये किलो।` was not interpreted as a follow-up to the bill draft, so localhost returned a generic clarification instead of updating the rate. Local backend responses also were not spoken through the connected Agora agent except at confirmation.

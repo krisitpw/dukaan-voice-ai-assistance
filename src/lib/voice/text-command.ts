@@ -20,6 +20,19 @@ export function textCommand(text: string, context?: Conversation): ShopCommand {
 export function parseTextCommand(text: string, context?: Conversation): ShopCommand | null {
   const trigger = voiceTrigger(text)
   if (trigger) return trigger
+  const question = text.normalize('NFKC').trim()
+  if (
+    /^(?:किसके नाम से|किस ग्राहक के नाम से|किस ग्राहक का|kiske naam se|kis customer ke naam).*?(?:बिल|bill)/i.test(
+      question,
+    ) ||
+    /\b(?:who|whose|which customer)\b.*\bbill\b|\bbill\b.*\b(?:made|created|saved) for\b/i.test(
+      question,
+    )
+  )
+    return commandSchema.parse({
+      action: 'get_bill_summary',
+      query: /बनाया|बनाए|banaya|made|created|saved|last/i.test(question) ? 'last' : undefined,
+    })
   const followup = billRateFollowup(text, context)
   if (followup) return followup
   const intent =

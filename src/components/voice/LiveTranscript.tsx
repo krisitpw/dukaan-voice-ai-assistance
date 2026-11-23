@@ -7,14 +7,12 @@ export default function LiveTranscript({
   listening,
   compact = false,
   paused = false,
-  inputMode = 'live',
 }: {
   items: TranscriptItem[]
   localUid?: string
   listening: boolean
   compact?: boolean
   paused?: boolean
-  inputMode?: 'live' | 'dictation'
 }) {
   const recent = items.slice(-6)
   const latestCommand = [...items]
@@ -25,32 +23,28 @@ export default function LiveTranscript({
     <section className="live-transcript" aria-live="polite" aria-relevant="additions text">
       <div className="live-transcript-heading">
         <span className="flex items-center gap-1.5">
-          <Icon name={inputMode === 'dictation' ? 'edit' : 'mic'} size={15} />
+          <Icon name="mic" size={15} />
           {compact ? 'आपकी बात' : 'Live Speech to Text'}
         </span>
         <span className={`transcript-activity ${listening ? 'is-active' : ''}`}>
           <span>
-            {inputMode === 'dictation'
-              ? 'Submitted text'
-              : compact
-                ? paused
-                  ? 'माइक बंद'
-                  : listening
-                    ? 'सुन रहा हूँ…'
-                    : 'तैयार'
+            {compact
+              ? paused
+                ? 'माइक बंद'
                 : listening
-                  ? 'Listening…'
-                  : 'Ready'}
+                  ? 'सुन रहा हूँ…'
+                  : 'तैयार'
+              : listening
+                ? 'Listening…'
+                : 'Ready'}
           </span>
-          {inputMode !== 'dictation' && (
-            <span className="transcript-wave" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-              <i />
-              <i />
-            </span>
-          )}
+          <span className="transcript-wave" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+            <i />
+            <i />
+          </span>
         </span>
       </div>
       {compact ? (
@@ -82,7 +76,7 @@ export default function LiveTranscript({
           <span>{latestCommand.text}</span>
         </p>
       )}
-      {compact && inputMode !== 'dictation' && (
+      {compact && (
         <div
           className={`flex h-6 items-center justify-center gap-[3px] ${listening ? 'text-green-500' : 'text-green-200'}`}
           aria-hidden="true"

@@ -353,6 +353,10 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     })
     assert.equal(persisted.total, 75)
     assert.equal(persisted.customer, customerId)
+    const summary = await command({ action: 'get_bill_summary', query: 'last' })
+    assert.equal(summary.data.customerName, 'Agora Ramesh')
+    assert.equal(summary.data.billId, persisted.id)
+    checks++
     assert.equal(
       (await store.findByID({ collection: 'products', id: productId, user, overrideAccess: false }))
         .stock,

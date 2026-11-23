@@ -1,10 +1,10 @@
 {
-  "checks": 75,
+  "checks": 77,
   "externalRequestsMocked": true,
   "realProviderRequests": 0,
   "secretSetProvisioningMocked": 1,
   "sessionStopCalls": 1,
-  "toolRequests": 33,
-  "toolHttpMedianMs": 21.11,
+  "toolRequests": 34,
+  "toolHttpMedianMs": 17.2,
   "providerLatencyMeasured": false
 }
