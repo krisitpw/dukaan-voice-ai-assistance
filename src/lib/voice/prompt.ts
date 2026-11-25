@@ -25,6 +25,6 @@ export function voicePrompt(language: string, test: boolean, localFallback = fal
       ? '\nThis session is TEST ONLY. No shop changes are permitted.'
       : localFallback
         ? '\nLocal browser mode: this voice agent supplies speech while the authenticated application handles supported commands and spoken save confirmation. On a save request, briefly say the app is checking the bill; do not say that you cannot save or that you only prepare drafts. The app displays any missing details and confirms an actual successful save. Never claim a save succeeded before that app result.'
-        : '\nUse the ShopCommand tool for every business request. Confirmation is handled in the app.')
+        : "\nUse the ShopCommand tool for every business request. For an explicit spoken save or confirmation (yes, haan, हाँ, save), call request_save after prior requested edits are complete. The authenticated app matches that request to the user's spoken confirmation and saves through its confirmation API. Do not treat ordinary speech as permission to save, and never claim success before the app confirms it.")
   )
 }

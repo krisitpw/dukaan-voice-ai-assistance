@@ -191,8 +191,75 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     const productId = (await confirm(draft)).recordId
     draft = (await command('add customer Ramesh phone +919000000003')).draft
     assert.equal(draft.resource, 'customers')
+    const autosavedCustomer = await request(
+      '/app-api/voice/conversation/draft',
+      { sessionId, revision: draft.revision, edits: { address: 'Autosaved correction' } },
+      first.cookie,
+      'PATCH',
+    )
+    assert.equal(autosavedCustomer.response.status, 200, JSON.stringify(autosavedCustomer.data))
+    assert.equal(
+      (
+        await request(
+          `/app-api/voice/session/status?sessionId=${sessionId}&remote=0`,
+          undefined,
+          first.cookie,
+        )
+      ).data.draft.data.address,
+      'Autosaved correction',
+    )
+    assert.equal(
+      (await store.count({ collection: 'customers', user, overrideAccess: false })).totalDocs,
+      0,
+    )
+    const staleAutosave = await request(
+      '/app-api/voice/conversation/draft',
+      { sessionId, revision: draft.revision, edits: { address: 'Stale correction' } },
+      first.cookie,
+      'PATCH',
+    )
+    assert.equal(staleAutosave.response.status, 409)
+    const otherAutosave = await request(
+      '/app-api/voice/conversation/draft',
+      {
+        sessionId,
+        revision: autosavedCustomer.data.draft.revision,
+        edits: { address: 'Other owner' },
+      },
+      second.cookie,
+      'PATCH',
+    )
+    assert.equal(otherAutosave.response.status, 404)
+    draft = autosavedCustomer.data.draft
+    checks += 3
     const customerId = (await confirm(draft)).recordId
     let added = await command('Ramesh ke liye bill bana do, do kilo chini pachaas rupaye kilo')
+    const originalItems = structuredClone(added.draft.data.items)
+    const unfinished = await request(
+      '/app-api/voice/conversation/draft',
+      {
+        sessionId,
+        revision: added.draft.revision,
+        edits: { items: originalItems.map((item: any) => ({ ...item, quantity: null })) },
+      },
+      first.cookie,
+      'PATCH',
+    )
+    assert.equal(unfinished.response.status, 200)
+    assert(unfinished.data.draft.missing.length)
+    assert.equal(
+      (await store.count({ collection: 'bills', user, overrideAccess: false })).totalDocs,
+      0,
+    )
+    const completed = await request(
+      '/app-api/voice/conversation/draft',
+      { sessionId, revision: unfinished.data.draft.revision, edits: { items: originalItems } },
+      first.cookie,
+      'PATCH',
+    )
+    assert.equal(completed.response.status, 200)
+    added = completed.data
+    checks += 2
     assert.equal(
       added.draft?.resource,
       'bills',
@@ -809,6 +876,75 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
         2,
       ) + '\n',
     )
+    // Customer details and the bill commit together through the existing authenticated endpoint.
+    const inlineBill = {
+      customer: null,
+      customerName: 'Inline HTTP buyer',
+      customerDetails: { name: 'Inline HTTP buyer', phone: '9876500012', address: 'Test address' },
+      items: [{ name: 'Test bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+      discount: 0,
+      paymentMethod: 'cash',
+      paymentStatus: 'paid',
+    }
+    const beforeCustomers = (
+      await store.count({ collection: 'customers', user, overrideAccess: false })
+    ).totalDocs
+    const invalidCustomer = await request(
+      '/app-api/data/bills',
+      { ...inlineBill, customerDetails: { name: 'Missing mobile' } },
+      first.cookie,
+    )
+    assert.equal(invalidCustomer.response.status, 422)
+    assert.equal(
+      (await store.count({ collection: 'customers', user, overrideAccess: false })).totalDocs,
+      beforeCustomers,
+    )
+    const invalidBill = await request(
+      '/app-api/data/bills',
+      {
+        ...inlineBill,
+        items: [
+          {
+            product: randomUUID(),
+            name: 'Missing product',
+            quantity: 1,
+            unit: 'piece',
+            unitPrice: 10,
+          },
+        ],
+      },
+      first.cookie,
+    )
+    assert.equal(invalidBill.response.status, 422)
+    assert.equal(
+      (await store.count({ collection: 'customers', user, overrideAccess: false })).totalDocs,
+      beforeCustomers,
+    )
+    const createdInline = await request('/app-api/data/bills', inlineBill, first.cookie)
+    assert.equal(createdInline.response.status, 201, JSON.stringify(createdInline.data))
+    const inlineCustomer = await store.findByID({
+      collection: 'customers',
+      id: createdInline.data.doc.customer,
+      user,
+      overrideAccess: false,
+    })
+    assert.equal(inlineCustomer.name, 'Inline HTTP buyer')
+    assert.equal(inlineCustomer.phone, '+919876500012')
+    assert.equal(createdInline.data.doc.customerDetails, undefined)
+    const reusedInline = await request('/app-api/data/bills', inlineBill, first.cookie)
+    assert.equal(reusedInline.response.status, 201)
+    assert.equal(reusedInline.data.doc.customer, inlineCustomer.id)
+    assert.equal(
+      (await store.count({ collection: 'customers', user, overrideAccess: false })).totalDocs,
+      beforeCustomers + 1,
+    )
+    const foreignCustomer = await request(
+      '/app-api/data/bills',
+      { ...inlineBill, customer: customerId, customerDetails: null },
+      second.cookie,
+    )
+    assert.equal(foreignCustomer.response.status, 404)
+    checks += 12
     const values = {
       httpChecks: checks,
       reportHttpMs: Number(reportMs.toFixed(2)),

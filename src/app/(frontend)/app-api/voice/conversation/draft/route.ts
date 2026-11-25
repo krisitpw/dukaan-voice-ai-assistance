@@ -7,10 +7,32 @@ import {
   saveConversation,
   shopOf,
   conversationView,
+  updateConversationDraft,
 } from '@/lib/voice/repository'
 import { ApiError } from '@/lib/api-error'
 import { assertSameOrigin, privateJSON } from '@/lib/voice/http'
 import { enforceRateLimit } from '@/lib/rate-limit'
+
+export async function PATCH(request: Request) {
+  try {
+    assertSameOrigin(request)
+    const user = await requireAppUser()
+    enforceRateLimit(`voice-draft-edit:${user.id}`, 120)
+    const body = z
+      .object({
+        sessionId: z.uuid(),
+        revision: z.number().int().positive(),
+        edits: z.record(z.string(), z.unknown()),
+      })
+      .strict()
+      .parse(await readJson(request))
+    return privateJSON(
+      await updateConversationDraft(user, body.sessionId, body.revision, body.edits),
+    )
+  } catch (error) {
+    return errorResponse(error)
+  }
+}
 
 export async function DELETE(request: Request) {
   try {
@@ -32,8 +54,10 @@ export async function DELETE(request: Request) {
           'DRAFT_CHANGED',
           'The draft changed. Review the latest details before cancelling.',
         )
-      conversation.draft = undefined
+      conversation.draft = conversation.suspendedBill
+      conversation.suspendedBill = undefined
       conversation.revision++
+      if (conversation.draft) conversation.draft.revision = conversation.revision
       conversation.turnVersion = (conversation.turnVersion || 0) + 1
       await saveConversation(store, session, conversation)
       return conversationView(conversation)

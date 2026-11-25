@@ -28,6 +28,7 @@ import {
   findActiveVoiceSession,
   readConversation,
   conversationView,
+  restoreDraftIntoSession,
   saveConversation,
   shopOf,
   type VoiceUser,
@@ -130,7 +131,7 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
   }
   const localToolFallback = toolOrigin?.mode === 'local'
   await getPool().execute(
-    'UPDATE dukaan_voice_sessions SET context=NULL,toolHash=NULL WHERE expiresAt<UTC_TIMESTAMP(3) AND (context IS NOT NULL OR toolHash IS NOT NULL)',
+    "UPDATE dukaan_voice_sessions SET context=CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(config,'$.hasDraft'))='0' THEN NULL ELSE context END,toolHash=NULL WHERE expiresAt<UTC_TIMESTAMP(3) AND (context IS NOT NULL OR toolHash IS NOT NULL)",
   )
   const row = await (
     await getStore()
@@ -181,6 +182,9 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
       ],
     )
     const row = await loadSession(user, id, store)
+    const initialContext = body.restoreDraftFrom
+      ? await restoreDraftIntoSession(user, body.restoreDraftFrom, row, store)
+      : { history: [], revision: 0 }
     if (body.transport === 'agora') {
       const event = await store.create({
         collection: 'usage-events',
@@ -193,8 +197,7 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
         data: { shop, capability: 'llm', provider: 'agora-session', units: 1, success: false },
       })
       await saveConversation(store, row, {
-        history: [],
-        revision: 0,
+        ...initialContext,
         usageId: event.id,
         llmUsageId: llmEvent.id,
       })
@@ -416,10 +419,12 @@ export async function sessionClient(user: VoiceUser, row: VoiceSession) {
       sessionId: row.id,
       engine: row.config.engine || 'sarvam',
       transport: row.transport,
+      localToolFallback: false,
       mode: row.mode,
       status: row.status,
       expiresAt: new Date(row.expiresAt).toISOString(),
       settings: row.config.engineSettings,
+      ...conversationView(readConversation(row)),
     }
   const { appId, certificate } = await agoraClient()
   if (row.config.appId && row.config.appId !== appId)
@@ -444,6 +449,7 @@ export async function sessionClient(user: VoiceUser, row: VoiceSession) {
     tokenExpiresAt: Date.now() + 900000,
     expiresAt: new Date(row.expiresAt).toISOString(),
     settings: row.config.engineSettings,
+    ...conversationView(readConversation(row)),
   }
 }
 export async function stopVoiceSession(

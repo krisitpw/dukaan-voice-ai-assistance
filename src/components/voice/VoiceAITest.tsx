@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Icon } from '../shop/ShopIcon'
 import { Field, input, button, secondaryButton, shopAPI, ErrorBox, Modal } from '../shop/client'
 import { browserRecorder } from './browser-recorder'
@@ -36,6 +36,7 @@ import { conversationPanels } from '@/lib/voice/transcripts'
 import { incompleteDraftMessage } from '@/lib/voice/draft-feedback'
 import { createVoiceCommandQueue } from '@/lib/voice/command-queue'
 import { createConversationGate, conversationStatus } from '@/lib/voice/client-state'
+import { createVoiceSaveIntent } from '@/lib/voice/draft-autosave'
 import { voiceScreens, type VoiceScreen, type VoiceNavigation } from '@/lib/voice/navigation'
 type Session = Partial<RTCSession> & {
   turnVersion?: number
@@ -55,8 +56,6 @@ type Engines = {
 }
 type Message = { role: 'user' | 'assistant'; text: string }
 const ms = (value: number | null) => (value === null ? '—' : `${Math.round(value)} ms`)
-const pendingConfirmationMessage =
-  'पिछला निर्देश अभी पूरा नहीं हुआ है। अपडेट किए हुए ड्राफ्ट की समीक्षा करके फिर पुष्टि करें।'
 function isExplicitCancellation(value: string) {
   return /^(?:cancel(?: the)?(?: current)? bill|cancel billing task|cancel session|stop this bill|बिल कैंसल(?: कर दो| कर दीजिए)?|बिल रद्द(?: कर दो| कर दीजिए)?|रद्द कर दो|रद्द कर दीजिए)$/i.test(
     value
@@ -154,12 +153,20 @@ export default function VoiceAITest({
     listenRetry = useRef<ReturnType<typeof setTimeout> | null>(null),
     urls = useRef<string[]>([])
   const stateGate = useRef(createConversationGate()),
-    latestServerTurn = useRef(0),
-    pendingManagedTurn = useRef<number | null>(null),
+    voiceSaveIntent = useRef(createVoiceSaveIntent()),
+    voiceSaveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null),
+    typedDraftPending = useRef(false),
+    draftFlush = useRef<(() => Promise<unknown>) | null>(null),
+    pendingConfirmation = useRef<{ sessionId: string; revision: number } | null>(null),
     lastDeliveryRequest = useRef('')
   const [processing, setProcessing] = useState(false),
+    [savingDraft, setSavingDraft] = useState(false),
+    [saveStatus, setSaveStatus] = useState(''),
     [toolExecuting, setToolExecuting] = useState(false),
     [transportReconnecting, setTransportReconnecting] = useState(false)
+  const registerDraftFlush = useCallback((flush: (() => Promise<unknown>) | null) => {
+    draftFlush.current = flush
+  }, [])
   draftRef.current = draft
   useEffect(() => {
     alive.current = true
@@ -168,6 +175,7 @@ export default function VoiceAITest({
       alive.current = false
       epoch.current++
       if (listenRetry.current) clearTimeout(listenRetry.current)
+      if (voiceSaveTimeout.current) clearTimeout(voiceSaveTimeout.current)
       recorder.current?.cancel()
       audioAbort.current?.abort()
       turnAbort.current?.abort()
@@ -286,6 +294,12 @@ export default function VoiceAITest({
     toolExecuting?: boolean
     deliveryReview?: { requestId: string; billId: string } | null
     confirmationRequested?: boolean
+    lastConfirmed?: {
+      resource: string
+      recordId: string
+      message: string
+      revision?: number
+    } | null
     deliveryBillId?: string
     navigation?: VoiceNavigation | 'bills' | null
     draft?: Draft | null
@@ -293,17 +307,36 @@ export default function VoiceAITest({
     lastResponse?: string | null
   }) {
     if (!stateGate.current(result)) return false
-    latestServerTurn.current = result.turnVersion!
-    if (pendingManagedTurn.current !== null && result.turnVersion! >= pendingManagedTurn.current) {
-      pendingManagedTurn.current = null
-      setError((current) => (current === pendingConfirmationMessage ? '' : current))
-    }
     setToolExecuting(result.toolExecuting === true)
     if ('draft' in result) {
       draftRef.current = result.draft || null
       setDraft(result.draft || null)
     }
-    setProcessing(pendingManagedTurn.current !== null)
+    setProcessing(result.toolExecuting === true)
+    const confirmed =
+      active.current &&
+      voiceSaveIntent.current.take(
+        active.current.sessionId,
+        result,
+        typedDraftPending.current || confirming.current,
+      )
+    if (confirmed) void confirm('हाँ', undefined, confirmed)
+    const saved = result.lastConfirmed
+    if (
+      saved &&
+      !confirming.current &&
+      pendingConfirmation.current?.sessionId ===
+        (active.current?.sessionId || lastSessionId.current) &&
+      pendingConfirmation.current?.revision === saved.revision
+    ) {
+      pendingConfirmation.current = null
+      setError('')
+      setSaveStatus('')
+      lastServerResponse.current = result.lastResponse || lastServerResponse.current
+      append('assistant', saved.message)
+      onRecordsChanged?.()
+      if (saved.resource === 'bills') onBill?.(saved.recordId)
+    }
     const delivery = result.deliveryReview
     if (delivery && delivery.requestId !== lastDeliveryRequest.current) {
       lastDeliveryRequest.current = delivery.requestId
@@ -341,7 +374,16 @@ export default function VoiceAITest({
       const result = await shopAPI('/app-api/voice/session/status')
       if (!alive.current) return
       setEngines(result.engines)
-      if (!active.current) setRecoverSessionId(result.activeSession?.sessionId || null)
+      if (!active.current) {
+        setRecoverSessionId(result.activeSession?.sessionId || null)
+        if (!result.activeSession && result.recoverableDraft && !typedDraftPending.current) {
+          setMode('shop')
+          lastSessionId.current = result.recoverableDraft.sessionId
+          draftRef.current = result.recoverableDraft.draft
+          setDraft(result.recoverableDraft.draft)
+          setNotice('आपका अधूरा ड्राफ्ट सुरक्षित है। Voice चालू करके वहीं से जारी रखें।')
+        }
+      }
       if (initial) {
         setSarvam(result.engines.sarvam.settings)
         setAgora(result.engines.agora.settings)
@@ -597,7 +639,7 @@ export default function VoiceAITest({
   }
   async function start(selected: VoiceEngine = engine, comparison?: string, resumeId?: string) {
     if (busy || active.current || !engines) return
-    if (embedded && draftRef.current && !session && !resumeId) {
+    if (embedded && draftRef.current && !lastSessionId.current && !session && !resumeId) {
       setError('Finish or cancel the saved bill draft before starting another voice task.')
       return
     }
@@ -607,9 +649,16 @@ export default function VoiceAITest({
     }
     pauseSamples()
     setBusy(true)
+    try {
+      await draftFlush.current?.()
+    } catch (failure) {
+      setError((failure as Error).message)
+      setBusy(false)
+      return
+    }
     stateGate.current = createConversationGate()
-    latestServerTurn.current = 0
-    pendingManagedTurn.current = null
+    voiceSaveIntent.current.clear()
+    typedDraftPending.current = false
     lastDeliveryRequest.current = ''
     setProcessing(false)
     setTransportReconnecting(false)
@@ -656,6 +705,9 @@ export default function VoiceAITest({
             requestId: crypto.randomUUID(),
             mode: comparison ? 'test' : mode,
             language,
+            ...(!comparison && draftRef.current && lastSessionId.current
+              ? { restoreDraftFrom: lastSessionId.current }
+              : {}),
             ...(comparison ? { testSentence: comparison } : {}),
             ...(selected === 'sarvam'
               ? {
@@ -676,7 +728,7 @@ export default function VoiceAITest({
         if (created.engine === 'sarvam') setSarvam(created.settings as SarvamEngineSettings)
         else setAgora(created.settings as AgoraEngineSettings)
       }
-      if (resumeId) {
+      if (resumeId || created.draft) {
         if (created.lastResponse) append('assistant', created.lastResponse)
         presentResult(created)
       }
@@ -771,15 +823,37 @@ export default function VoiceAITest({
                       return
                     }
                     const explicitConfirmation = isExplicitConfirmation(item.text)
-                    if (explicitConfirmation && draftRef.current) {
-                      await confirm(item.text, undefined, draftRef.current)
+                    if (explicitConfirmation) {
+                      if (created!.localToolFallback && draftRef.current) {
+                        await confirm(item.text, undefined, draftRef.current)
+                      } else {
+                        voiceSaveIntent.current.request(
+                          created!.sessionId,
+                          draftRef.current?.resource,
+                        )
+                        if (voiceSaveTimeout.current) clearTimeout(voiceSaveTimeout.current)
+                        voiceSaveTimeout.current = setTimeout(() => {
+                          if (
+                            active.current?.sessionId === created!.sessionId &&
+                            voiceSaveIntent.current.pending()
+                          ) {
+                            voiceSaveIntent.current.clear()
+                            setSaveStatus(
+                              'सेव का निर्देश पूरा नहीं हो पाया। ड्राफ्ट सुरक्षित है; सेव बटन दबाएँ या दोबारा “सेव” कहें।',
+                            )
+                          }
+                        }, 30000)
+                        setSaveStatus('सेव करने का निर्देश मिला। नवीनतम ड्राफ्ट जाँच रहे हैं…')
+                        const latest = await shopAPI(
+                          `/app-api/voice/session/status?sessionId=${created!.sessionId}&remote=0`,
+                        )
+                        if (canUpdate()) presentResult(latest)
+                      }
                       return
                     }
-                    if (!created!.localToolFallback) {
-                      pendingManagedTurn.current =
-                        Math.max(latestServerTurn.current, pendingManagedTurn.current || 0) + 1
-                      setProcessing(true)
-                    }
+                    voiceSaveIntent.current.clear()
+                    setSaveStatus('')
+                    setProcessing(true)
                     if (created!.localToolFallback) {
                       await sendLocalAgoraCommand(item.text, created!.sessionId)
                       return
@@ -935,7 +1009,7 @@ export default function VoiceAITest({
       setError((failure as Error).message)
     }
   }
-  async function end(clearDraft = true): Promise<boolean> {
+  async function end(clearDraft = false): Promise<boolean> {
     if (ending.current) return ending.current
     const operation = (async () => {
       const value = active.current
@@ -955,6 +1029,11 @@ export default function VoiceAITest({
       rtc.current = null
       let stopError: Error | null = null
       try {
+        await draftFlush
+          .current?.()
+          .catch(() =>
+            setNotice('ड्राफ्ट के कुछ बदलाव अभी सुरक्षित नहीं हुए। लिखे बदलाव जाँचें और दोबारा सेव करें।'),
+          )
         await shopAPI('/app-api/voice/session/metrics', {
           sessionId: value.sessionId,
           startup,
@@ -1017,26 +1096,48 @@ export default function VoiceAITest({
       setBusy(false)
     }
   }
+  async function persistDraftEdit(
+    edits: Record<string, unknown>,
+    revision: number,
+  ): Promise<Draft> {
+    const id = active.current?.sessionId || lastSessionId.current
+    if (!id) throw new Error('ड्राफ्ट उपलब्ध नहीं है। पेज फिर खोलें।')
+    const result = await shopAPI(
+      '/app-api/voice/conversation/draft',
+      { sessionId: id, revision, edits },
+      'PATCH',
+      AbortSignal.timeout(10000),
+    )
+    if ((active.current?.sessionId || lastSessionId.current) !== id || !presentResult(result))
+      throw new Error('नया ड्राफ्ट आ गया है। आपके लिखे बदलाव सुरक्षित हैं; समीक्षा करें।')
+    return result.draft
+  }
+  const markDraftPending = (pending: boolean) => {
+    typedDraftPending.current = pending
+    if (pending) {
+      voiceSaveIntent.current.clear()
+      setSaveStatus('')
+    }
+  }
+  async function confirmReviewed(edits: Record<string, unknown> | undefined, revision?: number) {
+    const latest = draftRef.current
+    if (latest) await confirm('हाँ', edits, { ...latest, revision: revision || latest.revision })
+  }
   async function confirm(
     confirmation = 'हाँ',
     edits?: Record<string, unknown>,
     latest = draftRef.current,
   ) {
-    const value = active.current
+    const value =
+      active.current ||
+      (lastSessionId.current && latest
+        ? ({ sessionId: lastSessionId.current, engine, mode, expiresAt: '' } as Session)
+        : null)
     if (!value || !latest) {
       if (edits) throw new Error('बातचीत बंद है। ड्राफ्ट रद्द करके नई बातचीत शुरू करें।')
       return
     }
     if (confirming.current) return
-    if (
-      value.engine === 'agora' &&
-      !value.localToolFallback &&
-      pendingManagedTurn.current !== null
-    ) {
-      setError(pendingConfirmationMessage)
-      if (edits) throw new Error(pendingConfirmationMessage)
-      return
-    }
     if (latest.missing.length && edits === undefined) {
       const message = incompleteDraftMessage(latest)
       setError(message)
@@ -1053,15 +1154,41 @@ export default function VoiceAITest({
       return
     }
     confirming.current = true
+    setSavingDraft(true)
     try {
-      const result = await shopAPI('/app-api/voice/conversation/confirm', {
-        sessionId: value.sessionId,
-        revision: latest.revision,
-        confirmation,
-        ...(edits ? { edits } : {}),
-      })
+      const current = await shopAPI(
+        `/app-api/voice/session/status?sessionId=${value.sessionId}&remote=0`,
+        undefined,
+        'GET',
+        AbortSignal.timeout(8000),
+      )
+      presentResult(current)
+      if (current.toolExecuting)
+        throw new Error('पिछला निर्देश पूरा हो रहा है। ड्राफ्ट सुरक्षित है; थोड़ी देर बाद फिर सेव करें।')
+      if (
+        (!current.draft || current.draft.revision !== latest.revision) &&
+        current.lastConfirmed?.revision !== latest.revision
+      )
+        throw new Error('ड्राफ्ट बदल गया है। नवीनतम जानकारी जाँचकर फिर सेव करें।')
+      pendingConfirmation.current = { sessionId: value.sessionId, revision: latest.revision }
+      const result = await shopAPI(
+        '/app-api/voice/conversation/confirm',
+        {
+          sessionId: value.sessionId,
+          revision: latest.revision,
+          confirmation,
+          ...(edits ? { edits } : {}),
+        },
+        'POST',
+        AbortSignal.timeout(15000),
+      )
       presentResult(result)
       setReview(false)
+      setError('')
+      typedDraftPending.current = false
+      voiceSaveIntent.current.clear()
+      setSaveStatus('')
+      pendingConfirmation.current = null
       const receipt = result.message || 'आपका बदलाव सेव हो गया है।'
       onRecordsChanged?.()
       append('assistant', receipt)
@@ -1109,10 +1236,12 @@ export default function VoiceAITest({
           setNotice('Saved. The text receipt is ready; speech playback failed.'),
         )
     } catch (e) {
-      setError((e as Error).message)
+      setSaveStatus('')
       if (edits) throw e
+      setError((e as Error).message)
     } finally {
       confirming.current = false
+      setSavingDraft(false)
       if (active.current?.engine === 'sarvam' && !mutedRef.current) void listen()
     }
   }
@@ -1392,8 +1521,11 @@ export default function VoiceAITest({
               <DraftReview
                 draft={displayedDraft}
                 test={mode === 'test'}
-                disabled={!session}
-                onConfirm={(edits) => confirm('हाँ', edits, displayedDraft)}
+                disabled={savingDraft || (!session && !lastSessionId.current)}
+                onDraftSave={persistDraftEdit}
+                onDraftPending={markDraftPending}
+                onDraftFlushReady={registerDraftFlush}
+                onConfirm={confirmReviewed}
               />
             </aside>
           ) : (
@@ -1401,19 +1533,29 @@ export default function VoiceAITest({
               draft={displayedDraft}
               sessionId={session?.sessionId}
               active={Boolean(session)}
-              busy={busy}
-              canSave={Boolean(session)}
+              busy={busy || savingDraft}
+              canSave={!savingDraft && Boolean(session || (draft && lastSessionId.current))}
               onCancel={() => void cancelDraftTask()}
-              onSave={async (values) => {
-                if (!draft) return
-                await confirm('हाँ', values as unknown as Record<string, unknown>, draft)
-              }}
+              onDraftSave={persistDraftEdit}
+              onDraftPending={markDraftPending}
+              onDraftFlushReady={registerDraftFlush}
+              onSave={(values, revision) =>
+                confirmReviewed(values as unknown as Record<string, unknown> | undefined, revision)
+              }
             />
           )}
           <section
             className="col-span-full flex min-w-0 flex-col items-center gap-3"
             aria-label="Voice controls"
           >
+            {saveStatus && (
+              <p
+                role="status"
+                className="max-w-xl rounded-xl border border-green-100 bg-white p-3 text-sm text-slate-700"
+              >
+                {saveStatus}
+              </p>
+            )}
             {!session && recoverSessionId && (
               <SessionRecoveryNotice
                 busy={busy}
@@ -1585,6 +1727,11 @@ export default function VoiceAITest({
           {notice && !embedded && (
             <p role="status" className="rounded-xl border bg-white p-4 text-xs leading-6">
               {notice}
+            </p>
+          )}
+          {saveStatus && !embedded && (
+            <p role="status" className="rounded-xl border bg-white p-4 text-sm leading-6">
+              {saveStatus}
             </p>
           )}
           {!engines ? (
@@ -2084,6 +2231,9 @@ export default function VoiceAITest({
                           )
                         : ''
                     }
+                    initialCustomerDetails={
+                      draft.data.customerDetails as BillEditorValues['customerDetails']
+                    }
                     initialDiscount={Number(draft.data.discount || 0)}
                     initialPaymentMethod={String(draft.data.paymentMethod || 'cash')}
                     initialPaymentStatus={String(draft.data.paymentStatus || 'due')}
@@ -2113,7 +2263,10 @@ export default function VoiceAITest({
                 <DraftReview
                   draft={draft}
                   test={session?.mode === 'test'}
-                  onConfirm={(edits) => confirm('हाँ', edits)}
+                  onDraftSave={persistDraftEdit}
+                  onDraftPending={markDraftPending}
+                  onDraftFlushReady={registerDraftFlush}
+                  onConfirm={confirmReviewed}
                 />
               )}
             </Modal>

@@ -24,7 +24,7 @@
     "test:voice": "node --conditions=react-server --import tsx --test tests/voice.test.ts",
     "test:voice-actions": "node --conditions=react-server --import tsx --test tests/voice-actions.test.ts",
     "test:voice-recovery": "node --conditions=react-server --import tsx --test tests/voice-recovery.test.ts",
-    "test:voice-reliability": "node --conditions=react-server --import tsx --test tests/voice-client-state.test.ts tests/voice-tool-origin.test.ts",
+    "test:voice-reliability": "node --conditions=react-server --import tsx --test tests/voice-client-state.test.ts tests/voice-tool-origin.test.ts tests/voice-draft-autosave.test.ts",
     "test:voice-transcripts": "node --experimental-test-module-mocks --import tsx --test tests/voice-transcripts.test.tsx",
     "test:voice-ui": "node --import tsx --test tests/voice-ui.test.tsx",
     "test:voice-command-understanding": "node --experimental-test-module-mocks --conditions=react-server --import tsx --test tests/voice-command-understanding.test.ts",

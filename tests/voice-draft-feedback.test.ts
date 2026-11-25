@@ -20,7 +20,7 @@ test('missing quantity, price and customer selection are explained without inven
   )
   assert.match(message, /Sugar की मात्रा/)
   assert.match(message, /Sugar की कीमत/)
-  assert.match(message, /मौजूदा ग्राहक चुनें या वॉक-इन/)
+  assert.match(message, /मौजूदा ग्राहक चुनें, नए ग्राहक का नाम और मोबाइल भरें, या वॉक-इन/)
   assert.doesNotMatch(message, /₹|50|100/)
 })
 test('zero-priced items are valid and complete drafts do not show missing-data errors', () => {

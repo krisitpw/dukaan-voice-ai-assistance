@@ -3,7 +3,7 @@ import { voiceSessionStatus } from '@/lib/voice/sessions'
 import { engineReadiness } from '@/lib/voice/engine-status'
 import { sessionIdSchema } from '@/lib/voice/catalog'
 import { privateJSON } from '@/lib/voice/http'
-import { findActiveVoiceSession } from '@/lib/voice/repository'
+import { findActiveVoiceSession, findRecoverableDraft } from '@/lib/voice/repository'
 import { instrumentRoute } from '@/lib/performance'
 export async function GET(request: Request) {
   return instrumentRoute('voice.status', handle)(request)
@@ -24,6 +24,7 @@ async function handle(request: Request) {
             ok: true,
             language: user.language,
             activeSession: await findActiveVoiceSession(user),
+            recoverableDraft: await findRecoverableDraft(user),
             ...(await engineReadiness()),
           },
     )

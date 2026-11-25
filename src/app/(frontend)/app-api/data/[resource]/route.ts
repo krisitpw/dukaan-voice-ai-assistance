@@ -3,6 +3,9 @@ import { ApiError, errorResponse, readJson, requireAppUser } from '@/lib/app-aut
 import { shopOf } from '@/lib/voice/repository'
 import { writeAudit } from '@/lib/audit'
 import { enforceRateLimit } from '@/lib/rate-limit'
+import { resolveBillCustomer } from '@/lib/bill-customer'
+import { billDraftSchema } from '@/lib/bill-customer-fields'
+import { schemas } from '@/lib/mysql/schema'
 
 const resources = {
   products: [
@@ -22,6 +25,7 @@ const resources = {
     'invoiceNumber',
     'customer',
     'customerName',
+    'customerDetails',
     'items',
     'discount',
     'paymentMethod',
@@ -129,7 +133,16 @@ export async function POST(request: Request, context: RouteContext<'/app-api/dat
     const doc = await payload.withShopLock(shopOf(user), async (tx) => {
       const saved = await tx.create({
         collection: resource,
-        data,
+        data:
+          resource === 'bills'
+            ? await resolveBillCustomer(
+                tx,
+                user,
+                billDraftSchema
+                  .extend({ invoiceNumber: schemas.bills.shape.invoiceNumber.optional() })
+                  .parse(data),
+              )
+            : data,
         user,
         overrideAccess: false,
       } as never)

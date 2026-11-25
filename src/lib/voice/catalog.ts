@@ -93,6 +93,7 @@ export const defaultVoiceSettings = voiceSettingsSchema.parse({})
 export const startSessionSchema = z
   .object({
     requestId: z.uuid(),
+    restoreDraftFrom: z.uuid().optional(),
     transport: z.enum(['agora', 'browser']).optional(),
     engine: z.enum(['sarvam', 'agora']).optional(),
     testSentence: z.string().max(300).optional(),
@@ -115,6 +116,7 @@ export function isExplicitConfirmation(text: string) {
     .normalize('NFKC')
     .trim()
     .replace(/[.!।]+$/g, '')
+  if (/^(?:save|सेव|सहेजें)$/iu.test(normalized)) return true
   // Common Hinglish spelling, still anchored to an explicit save request.
   // Negation and unrelated instructions must never become a confirmation.
   if (

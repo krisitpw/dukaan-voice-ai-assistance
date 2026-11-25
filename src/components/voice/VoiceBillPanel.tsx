@@ -5,7 +5,8 @@ import type { BillDraftItem, BillEditorValues } from '../shop/InvoiceModules'
 import { BillEditor, calculateBillTotals } from '../shop/InvoiceModules'
 import { Icon } from '../shop/ShopIcon'
 import { money } from '@/lib/shop-utils'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { useDraftAutosave } from './useDraftAutosave'
 import { incompleteDraftMessage } from '@/lib/voice/draft-feedback'
 
 export default function VoiceBillPanel({
@@ -16,22 +17,41 @@ export default function VoiceBillPanel({
   onCancel,
   onSave,
   canSave = true,
+  onDraftSave,
+  onDraftPending,
+  onDraftFlushReady,
 }: {
   draft: Draft | null
   sessionId?: string
   active: boolean
   busy: boolean
   onCancel: () => void
-  onSave: (values?: BillEditorValues) => Promise<void>
+  onSave: (values?: BillEditorValues, revision?: number) => Promise<void>
+  onDraftSave?: (edits: Record<string, unknown>, revision: number) => Promise<Draft>
+  onDraftPending?: (pending: boolean) => void
+  onDraftFlushReady?: (flush: (() => Promise<unknown>) | null) => void
   canSave?: boolean
 }) {
   const [editing, setEditing] = useState(false)
   const [editingSnapshot, setEditingSnapshot] = useState<Draft | null>(null)
+  const [editingKey, setEditingKey] = useState(0)
+  const editingRevision = useRef(0)
+  const autosave = useDraftAutosave(
+    canSave ? onDraftSave : undefined,
+    (saved) => {
+      editingRevision.current = saved.revision
+      setEditingSnapshot(saved)
+    },
+    onDraftPending,
+    onDraftFlushReady,
+  )
   const billDraft = draft?.resource === 'bills' ? draft : null
   const displayed = editing && editingSnapshot ? editingSnapshot : billDraft
   const beginEditing = () => {
     if (billDraft) {
       setEditingSnapshot(structuredClone(billDraft))
+      editingRevision.current = billDraft.revision
+      setEditingKey((value) => value + 1)
       setEditing(true)
     }
   }
@@ -46,7 +66,11 @@ export default function VoiceBillPanel({
         ? String(customer.id)
         : ''
   const totals = calculateBillTotals(items, Number(billDraft?.data.discount || 0))
-  const customerName = String(billDraft?.data.customerName || 'Walk-in customer')
+  const customerName = String(
+    billDraft?.data.customerName ||
+      (billDraft?.data.customerDetails as BillEditorValues['customerDetails'])?.name ||
+      'Walk-in customer',
+  )
 
   return (
     <aside className="voice-bill-panel" aria-label="Create bill">
@@ -76,6 +100,9 @@ export default function VoiceBillPanel({
 
       {billDraft ? (
         <div className="voice-bill-editor-wrap">
+          <p className="mb-3 text-xs leading-5 text-slate-600">
+            बिल ड्राफ्ट सुरक्षित है। रिकॉर्ड सेव करने के लिए “सेव” या “हाँ” कहें, या सेव बटन दबाएँ।
+          </p>
           {billDraft.operation === 'replace_bill' && (
             <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
               {billDraft.summary}
@@ -92,7 +119,10 @@ export default function VoiceBillPanel({
                   <button
                     type="button"
                     className="mt-2 block font-bold underline"
-                    onClick={beginEditing}
+                    onClick={() => {
+                      autosave.discard()
+                      beginEditing()
+                    }}
                   >
                     लिखे बदलाव छोड़कर नया बिल देखें
                   </button>
@@ -101,26 +131,46 @@ export default function VoiceBillPanel({
               <button
                 type="button"
                 className="voice-bill-edit-toggle"
-                onClick={() => setEditing(false)}
+                onClick={() =>
+                  void autosave
+                    .flush()
+                    .then(() => setEditing(false))
+                    .catch(() => {})
+                }
               >
                 वापस बिल देखें
               </button>
               <BillEditor
-                key={`${sessionId || 'voice'}:${editingSnapshot?.revision}`}
+                key={`${sessionId || 'voice'}:${editingKey}`}
                 initialItems={items}
                 initialCustomer={String(displayed?.data.customerName || '')}
                 initialCustomerId={initialCustomerId}
+                initialWalkIn={
+                  !initialCustomerId &&
+                  !displayed?.data.customerName &&
+                  !displayed?.data.customerDetails
+                }
+                initialCustomerDetails={
+                  displayed?.data.customerDetails as BillEditorValues['customerDetails']
+                }
                 initialDiscount={Number(displayed?.data.discount || 0)}
                 initialPaymentMethod={String(displayed?.data.paymentMethod || 'cash')}
                 initialPaymentStatus={String(displayed?.data.paymentStatus || 'due')}
                 aiGenerated
                 voicePanel
+                disabled={!canSave || busy}
                 submitLabel="बिल सेव करें"
+                onDraftChange={(values) => {
+                  onDraftPending?.(true)
+                  if (editingSnapshot?.revision === billDraft.revision)
+                    autosave.schedule(values, editingRevision.current)
+                }}
                 onVoiceSubmit={async (values) => {
                   if (!canSave) throw new Error('बातचीत बंद है। ड्राफ्ट रद्द करके नई बातचीत शुरू करें।')
                   if (editingSnapshot?.revision !== billDraft.revision)
                     throw new Error('बिल बदल गया है। नया बिल जाँचें; आपके लिखे बदलाव सुरक्षित हैं।')
-                  await onSave(values)
+                  const saved = await autosave.flush()
+                  await onSave(values, saved?.revision || editingRevision.current)
                 }}
               />
             </>
@@ -199,7 +249,12 @@ export default function VoiceBillPanel({
                 <button
                   type="button"
                   className="voice-bill-save"
-                  onClick={() => void onSave()}
+                  onClick={() =>
+                    void autosave
+                      .flush()
+                      .then((saved) => onSave(undefined, saved?.revision || billDraft.revision))
+                      .catch(() => {})
+                  }
                   disabled={busy || !canSave || billDraft.missing.length > 0}
                 >
                   <Icon name="check" size={16} /> बिल सेव करें
@@ -209,6 +264,16 @@ export default function VoiceBillPanel({
                 <p className="voice-bill-missing">{incompleteDraftMessage(billDraft)}</p>
               )}
             </>
+          )}
+          {autosave.status && (
+            <p role="status" className="mt-3 text-xs leading-5 text-slate-600">
+              {autosave.status}
+            </p>
+          )}
+          {autosave.error && (
+            <p role="alert" className="mt-3 text-xs leading-5 text-red-700">
+              {autosave.error}
+            </p>
           )}
         </div>
       ) : (

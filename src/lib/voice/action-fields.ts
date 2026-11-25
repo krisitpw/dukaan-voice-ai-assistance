@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { schemas } from '../mysql/schema'
 import type { Draft } from './repository'
+import { billDraftSchema } from '../bill-customer-fields'
 
 export const voiceResources = [
   'bills',
@@ -43,7 +44,7 @@ export const recordChangesSchema = z
   .strict()
 
 export const draftSchemas = {
-  bills: schemas.bills.omit({ invoiceNumber: true }),
+  bills: billDraftSchema,
   products: schemas.products,
   customers: schemas.customers,
   expenses: schemas.expenses,

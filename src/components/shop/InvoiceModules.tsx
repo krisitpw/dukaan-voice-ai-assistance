@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Bill, Shop } from '@/payload-types'
 import { money, quantityInUnit } from '@/lib/shop-utils'
 import {
@@ -23,8 +23,15 @@ export type BillDraftItem = {
   unitPrice: number | string | null
 }
 export type BillEditorValues = {
-  customer?: string
+  customer?: string | null
   customerName: string
+  customerDetails?: {
+    name: string
+    phone: string
+    address?: string
+    notes?: string
+    openingBalance?: number
+  } | null
   items: BillDraftItem[]
   discount: number
   paymentMethod: string
@@ -37,25 +44,33 @@ export function BillEditor({
   initialItems,
   initialCustomer,
   initialCustomerId,
+  initialCustomerDetails,
+  initialWalkIn = false,
   initialDiscount = 0,
   initialPaymentMethod = 'cash',
   initialPaymentStatus = 'paid',
   onSaved,
   onVoiceSubmit,
+  onDraftChange,
   aiGenerated = false,
   voicePanel = false,
+  disabled = false,
   submitLabel,
 }: {
   initialItems?: BillDraftItem[]
   initialCustomer?: string
   initialCustomerId?: string
+  initialCustomerDetails?: BillEditorValues['customerDetails']
+  initialWalkIn?: boolean
   initialDiscount?: number
   initialPaymentMethod?: string
   initialPaymentStatus?: string
   onSaved?: (id: string) => void
   onVoiceSubmit?: (values: BillEditorValues) => Promise<void>
+  onDraftChange?: (values: Record<string, unknown>) => void
   aiGenerated?: boolean
   voicePanel?: boolean
+  disabled?: boolean
   submitLabel?: string
 }) {
   const [items, setItems] = useState<BillDraftItem[]>(
@@ -69,6 +84,63 @@ export function BillEditor({
   const [productSearch, setProductSearch] = useState('')
   const [customerSearch, setCustomerSearch] = useState('')
   const [customerId, setCustomerId] = useState(initialCustomerId || '')
+  const [customerMode, setCustomerMode] = useState(
+    initialCustomerId ? 'existing' : initialWalkIn ? 'walk-in' : 'new',
+  )
+  const [customerPhone, setCustomerPhone] = useState(initialCustomerDetails?.phone || '')
+  const [customerAddress, setCustomerAddress] = useState(initialCustomerDetails?.address || '')
+  const [customerNotes, setCustomerNotes] = useState(initialCustomerDetails?.notes || '')
+  const [customerOpening, setCustomerOpening] = useState(
+    String(initialCustomerDetails?.openingBalance || 0),
+  )
+  const [customerName, setCustomerName] = useState(
+      initialCustomerDetails?.name || initialCustomer || '',
+    ),
+    [paymentMethod, setPaymentMethod] = useState(initialPaymentMethod),
+    [paymentStatus, setPaymentStatus] = useState(initialPaymentStatus)
+  const draftChange = useRef(onDraftChange),
+    lastDraft = useRef<string | null>(null)
+  draftChange.current = onDraftChange
+  useEffect(() => {
+    const values = {
+      customer: customerMode === 'existing' ? customerId || null : null,
+      customerName: customerMode === 'walk-in' ? '' : customerName,
+      customerDetails:
+        customerMode === 'new'
+          ? {
+              name: customerName,
+              phone: customerPhone,
+              address: customerAddress,
+              notes: customerNotes,
+              openingBalance: Number(customerOpening || 0),
+            }
+          : null,
+      items: items.map((item) => ({
+        ...item,
+        product: item.product || null,
+        quantity: item.quantity === '' ? null : Number(item.quantity),
+        unitPrice: item.unitPrice === '' || item.unitPrice == null ? null : Number(item.unitPrice),
+      })),
+      discount: Number(discount || 0),
+      paymentMethod,
+      paymentStatus,
+    }
+    const signature = JSON.stringify(values)
+    if (lastDraft.current !== null && lastDraft.current !== signature) draftChange.current?.(values)
+    lastDraft.current = signature
+  }, [
+    items,
+    customerId,
+    customerMode,
+    customerName,
+    customerPhone,
+    customerAddress,
+    customerNotes,
+    customerOpening,
+    discount,
+    paymentMethod,
+    paymentStatus,
+  ])
   const products = useChoices(
     'products',
     productSearch,
@@ -81,17 +153,29 @@ export function BillEditor({
   }
   return (
     <form
-      className={`space-y-4 ${voicePanel ? 'voice-bill-editor' : ''}`}
+      inert={busy || disabled}
+      aria-busy={busy || disabled}
+      className={`min-w-0 space-y-4 [&_input]:min-h-11! [&_input]:text-base! [&_select]:min-h-11! [&_select]:text-base! sm:[&_input]:text-sm! sm:[&_select]:text-sm! ${voicePanel ? 'voice-bill-editor' : ''}`}
       onSubmit={async (event) => {
         event.preventDefault()
         setBusy(true)
         setError('')
         try {
           const data = new FormData(event.currentTarget),
-            customer = customerId,
+            customer = customerMode === 'existing' ? customerId : '',
             values: BillEditorValues = {
-              ...(customer ? { customer } : {}),
-              customerName: String(data.get('customerName') || ''),
+              customer: customer || null,
+              customerName: customerMode === 'walk-in' ? '' : customerName,
+              customerDetails:
+                customerMode === 'new'
+                  ? {
+                      name: customerName,
+                      phone: customerPhone,
+                      address: customerAddress,
+                      notes: customerNotes,
+                      openingBalance: Number(customerOpening || 0),
+                    }
+                  : null,
               items: items.map((item) => ({
                 ...item,
                 ...(item.product ? { product: item.product } : { product: null }),
@@ -102,6 +186,10 @@ export function BillEditor({
               paymentMethod: String(data.get('paymentMethod')),
               paymentStatus: String(data.get('paymentStatus')),
             }
+          if (customerMode === 'existing' && !customer)
+            throw new Error('Select an existing customer.')
+          if (customerMode === 'new' && (!customerName.trim() || !customerPhone.trim()))
+            throw new Error('Customer name and mobile number are required.')
           if (onVoiceSubmit) await onVoiceSubmit(values)
           else {
             const result = await shopAPI('/app-api/data/bills', values)
@@ -114,37 +202,139 @@ export function BillEditor({
         }
       }}
     >
-      <Field label="Search customers">
-        <input
-          className={input}
-          value={customerSearch}
-          placeholder="Name or mobile prefix"
-          onChange={(e) => setCustomerSearch(e.target.value)}
-        />
-      </Field>
-      <Field label="Customer">
-        <select
-          name="customer"
-          className={input}
-          value={customerId}
-          onChange={(e) => setCustomerId(e.target.value)}
-        >
-          <option value="">Walk-in customer</option>
-          {customers.records.map((customer) => (
-            <option key={customer.id} value={customer.id}>
-              {customer.name} · {customer.phone}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field label="Customer name (optional)">
-        <input
-          name="customerName"
-          className={input}
-          defaultValue={initialCustomer}
-          maxLength={140}
-        />
-      </Field>
+      <fieldset className="min-w-0 space-y-3 rounded-xl border border-green-100 p-3">
+        <legend className="px-1 font-semibold">Customer details</legend>
+        <Field label="Customer type">
+          <select
+            className={input}
+            value={customerMode}
+            onChange={(event) => {
+              setCustomerMode(event.target.value)
+              setCustomerId('')
+              setCustomerName('')
+              setCustomerPhone('')
+              setCustomerAddress('')
+              setCustomerNotes('')
+              setCustomerOpening('0')
+            }}
+          >
+            <option value="existing">Existing customer</option>
+            <option value="new">New customer · name and mobile required</option>
+            <option value="walk-in">Walk-in customer</option>
+          </select>
+        </Field>
+        {customerMode === 'existing' && (
+          <>
+            <Field label="Search customers">
+              <input
+                className={input}
+                value={customerSearch}
+                placeholder="Name or mobile prefix"
+                onChange={(e) => setCustomerSearch(e.target.value)}
+              />
+            </Field>
+            <Field label="Customer">
+              <select
+                name="customer"
+                className={input}
+                value={customerId}
+                required
+                onChange={(event) => {
+                  setCustomerId(event.target.value)
+                  const selected = customers.records.find(
+                    (customer) => customer.id === event.target.value,
+                  )
+                  setCustomerName(selected?.name || '')
+                }}
+              >
+                <option value="">Select customer</option>
+                {customers.records.map((customer) => (
+                  <option key={customer.id} value={customer.id}>
+                    {customer.name} · {customer.phone}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {customerId && (
+              <p className="break-words text-sm">
+                Mobile:{' '}
+                {customers.records.find((customer) => customer.id === customerId)?.phone ||
+                  'Loading…'}
+              </p>
+            )}
+          </>
+        )}
+        {customerMode === 'new' && (
+          <>
+            <Field label="Customer name (required)">
+              <input
+                className={input}
+                name="customerName"
+                autoComplete="name"
+                required
+                maxLength={140}
+                value={customerName}
+                onChange={(event) => setCustomerName(event.target.value)}
+              />
+            </Field>
+            <Field label="Mobile number (required)">
+              <input
+                className={input}
+                name="customerPhone"
+                type="tel"
+                inputMode="tel"
+                autoComplete="tel"
+                required
+                maxLength={20}
+                value={customerPhone}
+                onChange={(event) => setCustomerPhone(event.target.value)}
+              />
+            </Field>
+            <details
+              open={Boolean(
+                initialCustomerDetails?.address ||
+                initialCustomerDetails?.notes ||
+                initialCustomerDetails?.openingBalance,
+              )}
+            >
+              <summary className="min-h-11 cursor-pointer py-3 text-sm">
+                Address, notes and opening balance (optional)
+              </summary>
+              <div className="space-y-3">
+                <Field label="Address">
+                  <input
+                    className={input}
+                    value={customerAddress}
+                    maxLength={500}
+                    onChange={(event) => setCustomerAddress(event.target.value)}
+                  />
+                </Field>
+                <Field label="Notes">
+                  <input
+                    className={input}
+                    value={customerNotes}
+                    maxLength={1000}
+                    onChange={(event) => setCustomerNotes(event.target.value)}
+                  />
+                </Field>
+                <Field label="Opening balance (₹)">
+                  <input
+                    className={input}
+                    type="number"
+                    step="0.01"
+                    value={customerOpening}
+                    onChange={(event) => setCustomerOpening(event.target.value)}
+                  />
+                </Field>
+              </div>
+            </details>
+            <p className="text-xs leading-5 text-slate-600">
+              Customer and bill are saved together after confirmation. An existing customer's
+              details are never overwritten here.
+            </p>
+          </>
+        )}
+      </fieldset>
       <Field label="Search catalog">
         <input
           className={input}
@@ -295,7 +485,12 @@ export function BillEditor({
       </Field>
       <div className="grid grid-cols-2 gap-3">
         <Field label="Payment method">
-          <select className={input} name="paymentMethod" defaultValue={initialPaymentMethod}>
+          <select
+            className={input}
+            name="paymentMethod"
+            value={paymentMethod}
+            onChange={(event) => setPaymentMethod(event.target.value)}
+          >
             {['cash', 'upi', 'card', 'credit'].map((value) => (
               <option key={value} value={value}>
                 {value}
@@ -304,7 +499,12 @@ export function BillEditor({
           </select>
         </Field>
         <Field label="Payment status">
-          <select className={input} name="paymentStatus" defaultValue={initialPaymentStatus}>
+          <select
+            className={input}
+            name="paymentStatus"
+            value={paymentStatus}
+            onChange={(event) => setPaymentStatus(event.target.value)}
+          >
             <option value="paid">Paid in full</option>
             <option value="due">Due · record payments later</option>
           </select>
@@ -317,7 +517,7 @@ export function BillEditor({
       <ErrorBox error={error || products.error || customers.error} />
       <button
         className={`${button} w-full ${voicePanel ? 'voice-bill-submit' : ''}`}
-        disabled={busy}
+        disabled={busy || disabled}
       >
         {busy ? 'Saving…' : submitLabel || 'Confirm and save bill'}
       </button>

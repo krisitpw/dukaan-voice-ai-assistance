@@ -6,6 +6,9 @@ import { commandSchema, runCommand } from '../src/lib/voice/commands'
 import {
   confirmDraft,
   saveConversation,
+  updateConversationDraft,
+  readConversation,
+  restoreDraftIntoSession,
   type Conversation,
   type ConversationSession,
   type VoiceUser,
@@ -1127,4 +1130,386 @@ test('a callback executing against a displayed draft blocks confirmation until i
   const saved = await confirmDraft(user, f.memory.row.id, revision, 'हाँ', undefined, f.store)
   assert(saved.saved)
   assert.equal(f.memory.records.customers.length, 1)
+})
+
+test('customer autosave preserves incomplete edits without creating a business record, then explicit confirmation saves once', async () => {
+  const f = fixture()
+  await f.command({ action: 'draft_customer', fields: { name: 'Original', phone: '9876543210' } })
+  await saveConversation(f.store, f.memory.row, f.context)
+  const revision = f.context.draft!.revision
+  const incomplete = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    revision,
+    { name: '', address: 'Typed address' },
+    f.store,
+  )
+  assert(incomplete.draft!.missing.length)
+  assert.equal(readConversation(f.memory.row).draft!.data.address, 'Typed address')
+  assert.equal(f.memory.records.customers.length, 0)
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, incomplete.draft!.revision, 'हाँ', undefined, f.store),
+    (e: any) => e.code === 'DRAFT_INCOMPLETE',
+  )
+  await assert.rejects(
+    updateConversationDraft(user, f.memory.row.id, revision, { name: 'Stale' }, f.store),
+    (e: any) => e.code === 'DRAFT_CHANGED',
+  )
+  await assert.rejects(
+    updateConversationDraft(
+      { ...user, id: 'other' },
+      f.memory.row.id,
+      incomplete.draft!.revision,
+      { name: 'Other owner' },
+      f.store,
+    ),
+    (e: any) => e.code === 'SESSION_NOT_FOUND',
+  )
+  await assert.rejects(
+    updateConversationDraft(
+      user,
+      f.memory.row.id,
+      incomplete.draft!.revision,
+      { shop: 'other' },
+      f.store,
+    ),
+    (e: any) => e.code === 'DRAFT_FIELD_FORBIDDEN',
+  )
+  const complete = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    incomplete.draft!.revision,
+    { name: 'Corrected' },
+    f.store,
+  )
+  assert.equal(complete.draft!.missing.length, 0)
+  const saved = await confirmDraft(
+    user,
+    f.memory.row.id,
+    complete.draft!.revision,
+    'हाँ',
+    undefined,
+    f.store,
+  )
+  const replay = await confirmDraft(
+    user,
+    f.memory.row.id,
+    complete.draft!.revision,
+    'हाँ',
+    undefined,
+    f.store,
+  )
+  assert.equal(saved.recordId, replay.recordId)
+  assert.equal(f.memory.records.customers.length, 1)
+  assert.equal(f.memory.records.customers[0].address, 'Typed address')
+})
+
+test('bill autosave allows unfinished quantities but final validation and line allowlists remain enforced', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+  })
+  await saveConversation(f.store, f.memory.row, f.context)
+  const first = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    f.context.draft!.revision,
+    { items: [{ name: 'Bag', product: null, quantity: null, unit: 'piece', unitPrice: 12 }] },
+    f.store,
+  )
+  assert(first.draft!.missing.length)
+  assert.equal(f.memory.records.bills.length, 0)
+  await assert.rejects(
+    updateConversationDraft(
+      user,
+      f.memory.row.id,
+      first.draft!.revision,
+      { items: [{ name: 'Bag', shop: 'other' }] },
+      f.store,
+    ),
+    (e: any) => e.code === 'DRAFT_FIELD_FORBIDDEN',
+  )
+  const latest = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    first.draft!.revision,
+    { items: [{ name: 'Bag', product: null, quantity: 2, unit: 'piece', unitPrice: 12 }] },
+    f.store,
+  )
+  assert.equal(calculateBillAmounts(latest.draft!.data.items as any[], 0).total, 24)
+  const saved = await confirmDraft(
+    user,
+    f.memory.row.id,
+    latest.draft!.revision,
+    'हाँ',
+    undefined,
+    f.store,
+  )
+  assert(saved.saved)
+  assert.equal(f.memory.records.bills.length, 1)
+})
+
+test('an expired voice transport does not prevent authenticated editing and explicit saving of its preserved draft', async () => {
+  const f = fixture()
+  await f.command({ action: 'draft_customer', fields: { name: 'Preserved', phone: '9876543210' } })
+  await saveConversation(f.store, f.memory.row, f.context)
+  f.memory.row.expiresAt = new Date(Date.now() - 10000)
+  f.memory.row.status = 'stopped'
+  const updated = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    f.context.draft!.revision,
+    { address: 'Preserved after expiry' },
+    f.store,
+  )
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, updated.draft!.revision, 'नहीं', undefined, f.store),
+    (e: any) => e.code === 'CONFIRMATION_REQUIRED',
+  )
+  const saved = await confirmDraft(
+    user,
+    f.memory.row.id,
+    updated.draft!.revision,
+    'हाँ',
+    undefined,
+    f.store,
+  )
+  assert(saved.saved)
+  assert.equal(f.memory.records.customers[0].address, 'Preserved after expiry')
+  assert.equal(
+    f.memory.row.status,
+    'stopped',
+    'Saving a draft must not restart or bill a voice provider',
+  )
+})
+
+test('restoration moves an owned expired customer draft and its suspended bill only once', async () => {
+  const f = fixture()
+  await f.command({ action: 'open_create_bill' })
+  await f.command({
+    action: 'draft_customer',
+    fields: { name: 'Pending customer', phone: '9876543210' },
+  })
+  await saveConversation(f.store, f.memory.row, f.context)
+  const source = f.memory.row
+  source.status = 'stopped'
+  source.expiresAt = new Date(Date.now() - 10000)
+  const target = {
+    ...source,
+    id: randomUUID(),
+    context: null,
+    status: 'active',
+    expiresAt: new Date(Date.now() + 60000),
+  }
+  const rows = new Map([
+    [source.id, source],
+    [target.id, target],
+  ])
+  const store = {
+    getTransactionConnection: () => ({
+      query: async (_sql: string, args: unknown[]) => {
+        const row = rows.get(String(args[0]))
+        return [row && args[1] === row.shop && args[2] === row.userId ? [row] : []]
+      },
+      execute: async (_sql: string, args: unknown[]) => {
+        const row = rows.get(String(args[2]))!
+        row.context = JSON.parse(String(args[0]))
+        return [{}]
+      },
+    }),
+  } as unknown as MySQLStore
+  const restored = await restoreDraftIntoSession(user, source.id, target, store)
+  assert.equal(restored.draft?.resource, 'customers')
+  assert.equal(restored.suspendedBill?.resource, 'bills')
+  assert.equal(readConversation(source).draft, undefined)
+  assert.equal(readConversation(target).draft?.data.name, 'Pending customer')
+  await assert.rejects(
+    restoreDraftIntoSession(user, source.id, target, store),
+    (e: any) => e.code === 'DRAFT_ALREADY_RESTORED',
+  )
+  await assert.rejects(
+    restoreDraftIntoSession({ ...user, id: 'other' }, target.id, source, store),
+    (e: any) => e.code === 'SESSION_NOT_FOUND',
+  )
+})
+
+test('new bill customer details autosave incomplete and finalize atomically once', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+  })
+  await saveConversation(f.store, f.memory.row, f.context)
+  const incomplete = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    f.context.draft!.revision,
+    {
+      customer: null,
+      customerName: 'New buyer',
+      customerDetails: { name: 'New buyer', phone: '' },
+    },
+    f.store,
+  )
+  assert(incomplete.draft!.missing.length)
+  assert.equal(f.memory.records.customers.length, 0)
+  assert.equal(f.memory.records.bills.length, 0)
+  const completed = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    incomplete.draft!.revision,
+    {
+      customerDetails: {
+        name: 'New buyer',
+        phone: '9876543210',
+        address: 'Jaipur',
+        notes: 'Delivery',
+        openingBalance: 0,
+      },
+    },
+    f.store,
+  )
+  assert.deepEqual(completed.draft!.missing, [])
+  const revision = completed.draft!.revision
+  const result = await confirmDraft(user, f.memory.row.id, revision, 'save', undefined, f.store)
+  assert.equal(f.memory.records.customers.length, 1)
+  assert.equal(f.memory.records.customers[0].phone, '+919876543210')
+  assert.equal(f.memory.records.bills[0].customer, f.memory.records.customers[0].id)
+  assert.equal(f.memory.records.bills[0].customerDetails, undefined)
+  assert.equal(
+    (await confirmDraft(user, f.memory.row.id, revision, 'yes', undefined, f.store)).recordId,
+    result.recordId,
+  )
+  assert.equal(f.memory.records.customers.length, 1)
+  assert.equal(f.memory.records.bills.length, 1)
+})
+test('bill customer creation rolls back with bill failure and rejects customer field injection', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+  })
+  await saveConversation(f.store, f.memory.row, f.context)
+  const revision = f.context.draft!.revision
+  await assert.rejects(
+    updateConversationDraft(
+      user,
+      f.memory.row.id,
+      revision,
+      { customerDetails: { name: 'New', phone: '9876543210', shop: 'other' } },
+      f.store,
+    ),
+    (e: any) => e.code === 'DRAFT_FIELD_FORBIDDEN',
+  )
+  const ready = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    revision,
+    { customerDetails: { name: 'New', phone: '9876543210' } },
+    f.store,
+  )
+  f.memory.failBillCreate = true
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, ready.draft!.revision, 'save', undefined, f.store),
+    /Synthetic create failure/,
+  )
+  assert.equal(f.memory.records.customers.length, 0)
+  assert.equal(f.memory.records.bills.length, 0)
+  assert.equal(f.memory.actions.length, 0)
+})
+test('new bill customer with existing mobile reuses matching identity and rejects different identity', async () => {
+  const f = fixture()
+  f.memory.records.customers.push({
+    id: 'existing',
+    shop: 'shop-one',
+    name: 'Buyer',
+    phone: '+919876543210',
+    address: 'Original',
+  })
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+  })
+  await saveConversation(f.store, f.memory.row, f.context)
+  const ready = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    f.context.draft!.revision,
+    { customerDetails: { name: 'Other buyer', phone: '9876543210' } },
+    f.store,
+  )
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, ready.draft!.revision, 'save', undefined, f.store),
+    (e: any) => e.code === 'CUSTOMER_PHONE_EXISTS',
+  )
+  const corrected = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    ready.draft!.revision,
+    { customerDetails: { name: 'Buyer', phone: '9876543210', address: 'Do not overwrite' } },
+    f.store,
+  )
+  await confirmDraft(user, f.memory.row.id, corrected.draft!.revision, 'save', undefined, f.store)
+  assert.equal(f.memory.records.customers.length, 1)
+  assert.equal(f.memory.records.customers[0].address, 'Original')
+  assert.equal(f.memory.records.bills[0].customer, 'existing')
+})
+
+test('editing an unpaid existing bill can add a new customer without changing replacement safeguards', async () => {
+  const f = fixture()
+  f.memory.records.bills.push({
+    id: 'original',
+    shop: 'shop-one',
+    invoiceNumber: 'DKN-EDIT-CUSTOMER',
+    items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+    discount: 0,
+    paymentMethod: 'cash',
+    paymentStatus: 'due',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+  })
+  await f.command({ action: 'edit_record', resource: 'bills', query: 'DKN-EDIT-CUSTOMER' })
+  assert.equal(f.context.draft!.operation, 'replace_bill')
+  await saveConversation(f.store, f.memory.row, f.context)
+  const ready = await updateConversationDraft(
+    user,
+    f.memory.row.id,
+    f.context.draft!.revision,
+    {
+      customer: null,
+      customerName: 'New buyer',
+      customerDetails: { name: 'New buyer', phone: '9876543210' },
+    },
+    f.store,
+  )
+  f.memory.failBillCreate = true
+  await assert.rejects(
+    confirmDraft(user, f.memory.row.id, ready.draft!.revision, 'save', undefined, f.store),
+    /Synthetic create failure/,
+  )
+  assert.equal(f.memory.records.bills[0].paymentStatus, 'due')
+  assert.equal(f.memory.records.customers.length, 0)
+  f.memory.failBillCreate = false
+  await confirmDraft(user, f.memory.row.id, ready.draft!.revision, 'save', undefined, f.store)
+  assert.equal(f.memory.records.bills[0].paymentStatus, 'cancelled')
+  assert.equal(f.memory.records.bills[1].customer, f.memory.records.customers[0].id)
+  assert.equal(calculateBillAmounts(f.memory.records.bills[1].items, 0).total, 10)
+})
+test('switching a typed new bill customer to walk-in clears pending identity details', async () => {
+  const f = fixture()
+  await f.command({
+    action: 'add_custom_item',
+    customApproved: true,
+    items: [{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }],
+  })
+  f.context.draft!.data.customerDetails = { name: 'Unfinished', phone: '' }
+  await f.command({ action: 'set_bill_customer', query: 'walk-in' })
+  assert.equal(f.context.draft!.data.customerDetails, null)
+  await f.save()
+  assert.equal(f.memory.records.customers.length, 0)
+  assert.equal(f.memory.records.bills[0].customer, null)
 })

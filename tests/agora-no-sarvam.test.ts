@@ -10,9 +10,17 @@ import { getPool } from '../src/lib/mysql/database'
 import { getStore } from '../src/lib/mysql/store'
 import { saveProviderCredentials } from '../src/lib/provider-credentials'
 import { startVoiceSession, stopVoiceSession, voiceSessionStatus } from '../src/lib/voice/sessions'
-import { loadSession, readConversation, shopOf, type VoiceUser } from '../src/lib/voice/repository'
+import {
+  loadSession,
+  readConversation,
+  shopOf,
+  confirmDraft,
+  findRecoverableDraft,
+  type VoiceUser,
+} from '../src/lib/voice/repository'
 import { executeAgoraTool } from '../src/lib/voice/agora-tool'
 import { voicePeriodRange } from '../src/lib/shop-utils'
+import { createVoiceSaveIntent } from '../src/lib/voice/draft-autosave'
 const base = process.env.DUKAAN_TEST_BASE_URL!
 if (!base) throw new Error('Run this test through pnpm test:disposable.')
 const realFetch = globalThis.fetch
@@ -461,7 +469,14 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     assert.equal(saveRequest.confirmationRequested, true)
     checks++
     const finalDraft = readConversation(await loadSession(user, session.sessionId)).draft!
-    const saved = await confirm(finalDraft)
+    const spokenSave = createVoiceSaveIntent()
+    spokenSave.request(session.sessionId, 'bills')
+    const reviewed = spokenSave.take(session.sessionId, saveRequest as any)
+    assert.equal(reviewed?.revision, finalDraft.revision)
+    const saved = await confirm(reviewed)
+    assert.equal(spokenSave.take(session.sessionId, saveRequest as any), null)
+    assert.equal(saved.lastConfirmed.revision, reviewed!.revision)
+    checks++
     let persisted = await store.findByID({
       collection: 'bills',
       id: saved.recordId,
@@ -668,7 +683,20 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     })
     assert.equal(retired.status, 410)
     checks++
-    await stopVoiceSession(user, session.sessionId)
+    const pendingCustomer = await executeAgoraTool(
+      user,
+      session.sessionId,
+      {
+        arguments: {
+          action: 'draft_customer',
+          fields: { name: 'Restored draft customer', phone: '+919000000099' },
+        },
+        toolCallId: randomUUID(),
+        draftRevision: revision,
+      },
+      store,
+    )
+    await stopVoiceSession(user, session.sessionId, false, false, true)
     assert.equal(stopCalls, 1)
     assert.equal(
       (await loadSession(user, session.sessionId, undefined, false, true)).status,
@@ -676,6 +704,62 @@ test('Agora/Murf startup, managed ShopCommand persistence and analytics work wit
     )
     started = null
     checks++
+    // Simulate a preserved draft from the prior version without the new hasDraft marker.
+    await db.execute(
+      "UPDATE dukaan_voice_sessions SET expiresAt=DATE_SUB(UTC_TIMESTAMP(3),INTERVAL 1 MINUTE),config=JSON_REMOVE(config,'$.hasDraft') WHERE id=?",
+      [session.sessionId],
+    )
+    assert.equal((await findRecoverableDraft(user))?.sessionId, session.sessionId)
+    const restored = await startVoiceSession(user, {
+      engine: 'agora',
+      mode: 'shop',
+      language: 'hi',
+      requestId: randomUUID(),
+      restoreDraftFrom: session.sessionId,
+    })
+    started = restored
+    assert.equal(restored.draft?.resource, 'customers')
+    assert.equal(restored.draft?.data.name, 'Restored draft customer')
+    assert(restored.draft!.revision > (pendingCustomer.draft as any).revision)
+    assert.equal(
+      readConversation(await loadSession(user, session.sessionId, undefined, false, true)).draft,
+      undefined,
+    )
+    await stopVoiceSession(user, restored.sessionId, false, false, true)
+    started = null
+    await db.execute(
+      'UPDATE dukaan_voice_sessions SET expiresAt=DATE_SUB(UTC_TIMESTAMP(3),INTERVAL 1 MINUTE) WHERE id=?',
+      [restored.sessionId],
+    )
+    const restoredId = (
+      await confirmDraft(user, restored.sessionId, restored.draft!.revision, 'हाँ', undefined, store)
+    ).recordId
+    assert.equal(
+      (
+        await confirmDraft(
+          user,
+          restored.sessionId,
+          restored.draft!.revision,
+          'हाँ',
+          undefined,
+          store,
+        )
+      ).recordId,
+      restoredId,
+    )
+    assert.equal(
+      (
+        await store.find({
+          collection: 'customers',
+          user,
+          overrideAccess: false,
+          where: { name: { equals: 'Restored draft customer' } },
+        })
+      ).totalDocs,
+      1,
+    )
+    assert.equal(await findRecoverableDraft(user), null)
+    checks += 7
     assert.equal(process.env.SARVAM_API_KEY, '')
     const percentiles = (samples: number[]) => {
       const sorted = [...samples].sort((a, b) => a - b)

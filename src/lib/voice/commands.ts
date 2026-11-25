@@ -96,8 +96,8 @@ export type CommandResult = {
 }
 function checkBillDraft(draft: Draft) {
   draft.missing = draftMissing(draft)
-  if (draft.data.customerName && !draft.data.customer)
-    draft.missing.push('ग्राहक चुनें या वॉक-इन ग्राहक के रूप में जारी रखें।')
+  if (draft.data.customerName && !draft.data.customer && !draft.data.customerDetails)
+    draft.missing.push('मौजूदा ग्राहक चुनें, नए ग्राहक का नाम और मोबाइल भरें, या वॉक-इन ग्राहक चुनें।')
   return draft
 }
 export async function runCommand(
@@ -324,7 +324,7 @@ export async function runCommand(
     if (currentBill && /^(?:walk[ -]?in|वॉक[ -]?इन)$/i.test(name.trim())) {
       const next = checkBillDraft({
         ...currentBill,
-        data: { ...currentBill.data, customer: null, customerName: '' },
+        data: { ...currentBill.data, customer: null, customerName: '', customerDetails: null },
         revision: ++context.revision,
         summary: 'वॉक-इन ग्राहक चुन लिया।',
       })
@@ -364,7 +364,12 @@ export async function runCommand(
     }
     const next: Draft = {
       ...currentBill,
-      data: { ...currentBill.data, customer: customer.id, customerName: customer.name },
+      data: {
+        ...currentBill.data,
+        customer: customer.id,
+        customerName: customer.name,
+        customerDetails: null,
+      },
       missing: currentBill.missing.filter((message) => !message.startsWith('ग्राहक नहीं मिला')),
       revision: ++context.revision,
       summary: `${customer.name} के बिल में सामान बताइए।`,
@@ -573,6 +578,7 @@ export async function runCommand(
         }
       data.customerName = input.customerName
       data.customer = customer?.id || null
+      data.customerDetails = null
     }
     const missing: string[] = []
     if (!items.length) missing.push('बिल में कौन सा सामान जोड़ना है?')

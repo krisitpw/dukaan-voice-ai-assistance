@@ -1,5 +1,7 @@
 import 'server-only'
-import { applyDraftEdits } from './draft-edits'
+import { applyDraftEdits, applyDraftPatch } from './draft-edits'
+import { draftMissing } from './action-fields'
+import { resolveBillCustomer } from '../bill-customer'
 import { randomUUID } from 'node:crypto'
 import { getStore, MySQLStore } from '../mysql/store'
 import { getPool } from '../mysql/database'
@@ -27,7 +29,7 @@ export type Conversation = {
   mode?: 'shop' | 'test'
   draft?: Draft
   revision: number
-  lastSaved?: { resource: string; recordId: string; message: string }
+  lastSaved?: { resource: string; recordId: string; message: string; revision?: number }
   turnVersion?: number
   llmUsageId?: string
   usageId?: string
@@ -59,6 +61,7 @@ export type VoiceSession = {
     language?: 'hi' | 'hinglish' | 'en'
     localToolFallback?: boolean
     toolActivity?: { toolCallId: string; startedAt: number }
+    hasDraft?: boolean
   }
   channel: string
   clientUid: string
@@ -94,6 +97,64 @@ export async function findActiveVoiceSession(user: VoiceUser, store?: MySQLStore
     status: row.status,
     expiresAt: new Date(row.expiresAt).toISOString(),
   }
+}
+export async function findRecoverableDraft(user: VoiceUser, store?: MySQLStore) {
+  const db = store?.getTransactionConnection() || getPool()
+  const [rows] = await db.query<any[]>(
+    "SELECT * FROM dukaan_voice_sessions WHERE shop=? AND userId=? AND mode='shop' AND context IS NOT NULL ORDER BY updatedAt DESC LIMIT 20",
+    [shopOf(user), user.id],
+  )
+  for (const row of rows) {
+    row.config = unpack(row.config)
+    if (!row.config.engine || row.config.inputMode) continue
+    const context = readConversation(row)
+    if (context.draft) return { sessionId: row.id as string, draft: context.draft }
+  }
+  return null
+}
+export async function restoreDraftIntoSession(
+  user: VoiceUser,
+  sourceId: string,
+  target: VoiceSession,
+  store: MySQLStore,
+): Promise<Conversation> {
+  const source = await loadSession(user, sourceId, store, true, true)
+  if (source.mode !== target.mode || target.mode !== 'shop')
+    throw new ApiError(
+      409,
+      'SESSION_MODE_MISMATCH',
+      'Only a shop draft can be restored into a shop conversation.',
+    )
+  if (
+    new Date(source.expiresAt).getTime() > Date.now() &&
+    ['active', 'starting'].includes(source.status)
+  )
+    throw new ApiError(
+      409,
+      'SESSION_ACTIVE',
+      'Reconnect to the existing conversation before restoring its draft.',
+    )
+  const prior = readConversation(source)
+  if (!prior.draft)
+    throw new ApiError(
+      409,
+      'DRAFT_ALREADY_RESTORED',
+      'This draft was already saved, cancelled or moved to another conversation.',
+    )
+  const revision = prior.revision + 1
+  const restored: Conversation = {
+    history: [],
+    revision,
+    draft: { ...prior.draft, revision },
+    ...(prior.suspendedBill ? { suspendedBill: prior.suspendedBill } : {}),
+  }
+  prior.draft = undefined
+  prior.suspendedBill = undefined
+  prior.revision++
+  prior.turnVersion = (prior.turnVersion || 0) + 1
+  await saveConversation(store, source, prior)
+  await saveConversation(store, target, restored)
+  return restored
 }
 export async function loadSession(
   user: VoiceUser,
@@ -173,25 +234,68 @@ export async function saveConversation(
   await store
     .getTransactionConnection()
     .execute(
-      'UPDATE dukaan_voice_sessions SET context=?,updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND shop=? AND userId=?',
-      [JSON.stringify(value), row.id, row.shop, row.userId],
+      "UPDATE dukaan_voice_sessions SET context=?,config=JSON_SET(config,'$.hasDraft',?),updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND shop=? AND userId=?",
+      [JSON.stringify(value), Boolean(context.draft), row.id, row.shop, row.userId],
     )
+  row.context = value
+  row.config.hasDraft = Boolean(context.draft)
+}
+export async function updateConversationDraft(
+  user: VoiceUser,
+  sessionId: string,
+  revision: number,
+  edits: unknown,
+  base?: MySQLStore,
+) {
+  return withConversation(
+    user,
+    sessionId,
+    async (store, row, context) => {
+      const draft = context.draft
+      if (!draft || draft.revision !== revision)
+        throw new ApiError(
+          409,
+          'DRAFT_CHANGED',
+          'The draft changed. Your typed changes are preserved; review the latest draft before retrying.',
+        )
+      const data = applyDraftPatch(draft, edits)
+      if (JSON.stringify(data) === JSON.stringify(draft.data))
+        return { ok: true, ...conversationView(context) }
+      context.draft = { ...draft, data, revision: ++context.revision }
+      context.draft.missing = draftMissing(context.draft)
+      if (
+        draft.resource === 'bills' &&
+        data.customerName &&
+        !data.customer &&
+        !data.customerDetails
+      )
+        context.draft.missing.push(
+          'मौजूदा ग्राहक चुनें, नए ग्राहक का नाम और मोबाइल भरें, या वॉक-इन ग्राहक चुनें।',
+        )
+      context.turnVersion = (context.turnVersion || 0) + 1
+      await saveConversation(store, row, context)
+      return { ok: true, ...conversationView(context) }
+    },
+    base,
+    true,
+  )
 }
 export async function withConversation<T>(
   user: VoiceUser,
   id: string,
   run: (store: MySQLStore, row: ConversationSession, context: Conversation) => Promise<T>,
   base?: MySQLStore,
+  allowInactiveDraft = false,
 ) {
   return (base || (await getStore())).withShopLock(shopOf(user), async (store) => {
-    const row = await loadConversationSession(user, id, store, true)
+    const row = await loadConversationSession(user, id, store, true, allowInactiveDraft)
     if (!row.config.engine || row.config.inputMode)
       throw new ApiError(
         409,
         'LEGACY_SESSION',
         'End the old combined session and start an independent engine.',
       )
-    if (!['active', 'starting', 'RUNNING', 'STARTING'].includes(row.status))
+    if (!allowInactiveDraft && !['active', 'starting', 'RUNNING', 'STARTING'].includes(row.status))
       throw new ApiError(409, 'SESSION_CLOSED', 'Start a new voice conversation.')
     return run(store, row, readConversation(row))
   })
@@ -257,29 +361,6 @@ export async function confirmDraft(
         draft.missing = []
       }
       if (draft.missing.length) throw new ApiError(422, 'DRAFT_INCOMPLETE', draft.missing.join(' '))
-      if (draft.resource === 'bills' && draft.data.customerName && !draft.data.customer) {
-        const result = await store.find({
-          collection: 'customers',
-          limit: 2,
-          depth: 0,
-          user,
-          overrideAccess: false,
-          where: { name: { equals: String(draft.data.customerName) } },
-        })
-        if (result.docs.length > 1)
-          throw new ApiError(
-            422,
-            'AMBIGUOUS_CUSTOMER',
-            'Choose the correct matching customer in the bill form, or clear the customer name to use a walk-in customer.',
-          )
-        if (result.docs.length === 1) draft.data.customer = result.docs[0].id
-        if (!result.docs.length)
-          throw new ApiError(
-            422,
-            'CUSTOMER_NOT_FOUND',
-            'The named customer was not found. Select an existing customer or explicitly choose walk-in before saving.',
-          )
-      }
       draft.data = applyDraftEdits(draft, {})
       if (['update', 'replace_bill', 'cancel_bill'].includes(draft.operation || '')) {
         if (!draft.recordId || !draft.sourceUpdatedAt)
@@ -326,6 +407,8 @@ export async function confirmDraft(
           })
         }
       }
+      if (draft.resource === 'bills' && !['update', 'cancel_bill'].includes(draft.operation || ''))
+        draft.data = await resolveBillCustomer(store, user, draft.data)
       const doc =
         draft.operation === 'update' || draft.operation === 'cancel_bill'
           ? await store.update({
@@ -374,6 +457,7 @@ export async function confirmDraft(
         customers: 'ग्राहक की जानकारी सेव हो गई है।',
       }
       context.lastSaved = {
+        revision: draft.revision,
         resource: draft.resource,
         recordId: doc.id,
         message:
@@ -392,7 +476,12 @@ export async function confirmDraft(
       if (draft.resource === 'customers' && context.suspendedBill) {
         context.draft = {
           ...context.suspendedBill,
-          data: { ...context.suspendedBill.data, customer: doc.id, customerName: draft.data.name },
+          data: {
+            ...context.suspendedBill.data,
+            customer: doc.id,
+            customerName: draft.data.name,
+            customerDetails: null,
+          },
           revision: ++context.revision,
         }
         const { draftMissing } = await import('./action-fields')
@@ -422,5 +511,6 @@ export async function confirmDraft(
       }
     },
     base,
+    true,
   )
 }

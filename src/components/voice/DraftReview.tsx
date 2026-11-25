@@ -1,17 +1,51 @@
 'use client'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useDraftAutosave } from './useDraftAutosave'
 import type { Draft } from '@/lib/voice/repository'
 import { Field, input, button, useChoices, ErrorBox } from '../shop/client'
 import { money, indiaDay } from '@/lib/shop-utils'
+function reviewFields(draft: Draft) {
+  return draft.resource === 'products'
+    ? [
+        'name',
+        'sku',
+        'unit',
+        'salePrice',
+        'purchasePrice',
+        'category',
+        'barcode',
+        'lowStockAt',
+        ...(draft.operation === 'update' ? [] : ['stock']),
+      ]
+    : draft.resource === 'customers'
+      ? ['name', 'phone', 'address', 'notes', 'openingBalance']
+      : draft.resource === 'bills' && ['update', 'cancel_bill'].includes(draft.operation || '')
+        ? draft.operation === 'cancel_bill'
+          ? ['notes']
+          : ['customerName', 'notes']
+        : draft.resource === 'bills'
+          ? ['items', 'customerName', 'customer', 'discount', 'paymentMethod', 'paymentStatus']
+          : draft.resource === 'expenses'
+            ? ['amount', 'description', 'category', 'expenseDate', 'paymentMethod', 'notes']
+            : draft.resource === 'payments'
+              ? ['amount', 'customer']
+              : ['quantity', 'product']
+}
 export default function DraftReview({
   draft,
   test,
   onConfirm,
   disabled = false,
+  onDraftSave,
+  onDraftPending,
+  onDraftFlushReady,
 }: {
   draft: Draft
   test: boolean
-  onConfirm: (edits: Record<string, unknown>) => Promise<void>
+  onConfirm: (edits: Record<string, unknown>, revision?: number) => Promise<void>
+  onDraftSave?: (edits: Record<string, unknown>, revision: number) => Promise<Draft>
+  onDraftPending?: (pending: boolean) => void
+  onDraftFlushReady?: (flush: (() => Promise<unknown>) | null) => void
   disabled?: boolean
 }) {
   const [data, setData] = useState<Record<string, any>>({ ...draft.data }),
@@ -19,9 +53,23 @@ export default function DraftReview({
     [error, setError] = useState('')
   const [formRevision, setFormRevision] = useState(draft.revision),
     [dirty, setDirty] = useState(false)
+  const revisionRef = useRef(formRevision)
+  const dataRef = useRef(data)
+  const autosave = useDraftAutosave(
+    !test && !disabled ? onDraftSave : undefined,
+    (saved, pending) => {
+      revisionRef.current = saved.revision
+      setFormRevision(saved.revision)
+      setDirty(pending)
+    },
+    onDraftPending,
+    onDraftFlushReady,
+  )
   const changedWhileEditing = dirty && formRevision !== draft.revision
   useEffect(() => {
     if (!dirty) {
+      dataRef.current = { ...draft.data }
+      revisionRef.current = draft.revision
       setData({ ...draft.data })
       setFormRevision(draft.revision)
     }
@@ -41,7 +89,18 @@ export default function DraftReview({
     )
   const change = (key: string, value: unknown) => {
     setDirty(true)
-    setData((current) => ({ ...current, [key]: value }))
+    const next = { ...dataRef.current, [key]: value }
+    dataRef.current = next
+    setData(next)
+    if (!changedWhileEditing)
+      autosave.schedule(
+        Object.fromEntries(
+          reviewFields(draft)
+            .filter((field) => next[field] !== undefined)
+            .map((field) => [field, next[field]]),
+        ),
+        revisionRef.current,
+      )
   }
   const field = (key: string, label: string, type = 'text') => (
     <Field label={label}>
@@ -74,58 +133,22 @@ export default function DraftReview({
   )
   return (
     <form
-      className="space-y-4"
+      inert={busy}
+      aria-busy={busy}
+      className="min-w-0 space-y-3 [&_input]:min-h-11 [&_input]:text-base [&_select]:min-h-11 [&_select]:text-base sm:[&_input]:text-sm sm:[&_select]:text-sm"
       onSubmit={async (event) => {
         event.preventDefault()
         if (changedWhileEditing || disabled) return
         setBusy(true)
         setError('')
         try {
-          const fields =
-            draft.resource === 'products'
-              ? [
-                  'name',
-                  'sku',
-                  'unit',
-                  'salePrice',
-                  'purchasePrice',
-                  'category',
-                  'barcode',
-                  'lowStockAt',
-                  ...(draft.operation === 'update' ? [] : ['stock']),
-                ]
-              : draft.resource === 'customers'
-                ? ['name', 'phone', 'address', 'notes', 'openingBalance']
-                : draft.resource === 'bills' &&
-                    ['update', 'cancel_bill'].includes(draft.operation || '')
-                  ? draft.operation === 'cancel_bill'
-                    ? ['notes']
-                    : ['customerName', 'notes']
-                  : draft.resource === 'bills'
-                    ? [
-                        'items',
-                        'customerName',
-                        'customer',
-                        'discount',
-                        'paymentMethod',
-                        'paymentStatus',
-                      ]
-                    : draft.resource === 'expenses'
-                      ? [
-                          'amount',
-                          'description',
-                          'category',
-                          'expenseDate',
-                          'paymentMethod',
-                          'notes',
-                        ]
-                      : draft.resource === 'payments'
-                        ? ['amount', 'customer']
-                        : ['quantity', 'product']
+          const saved = await autosave.flush()
+          const fields = reviewFields(draft)
           await onConfirm(
             Object.fromEntries(
               fields.filter((key) => data[key] !== undefined).map((key) => [key, data[key]]),
             ),
+            saved?.revision || revisionRef.current,
           )
         } catch (error) {
           setError((error as Error).message)
@@ -135,8 +158,9 @@ export default function DraftReview({
       }}
     >
       <p className="text-xs leading-6 text-[var(--muted)]">
-        Review and correct the details. The server recalculates totals and checks stock when you
-        confirm.
+        {onDraftSave && !test
+          ? 'ड्राफ्ट के बदलाव अपने-आप सुरक्षित होंगे। रिकॉर्ड सेव करने के लिए “सेव” या “हाँ” कहें, या नीचे बटन दबाएँ।'
+          : 'Review and correct the details. The server recalculates totals and checks stock when you confirm.'}
       </p>
       {changedWhileEditing && (
         <div role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-900">
@@ -145,12 +169,13 @@ export default function DraftReview({
             type="button"
             className="mt-2 block font-bold underline"
             onClick={() => {
+              autosave.discard()
               setData({ ...draft.data })
               setDirty(false)
               setFormRevision(draft.revision)
             }}
           >
-            नया ड्राफ्ट देखें
+            लिखे बदलाव छोड़कर नया ड्राफ्ट देखें
           </button>
         </div>
       )}
@@ -195,9 +220,19 @@ export default function DraftReview({
         <>
           {field('name', 'ग्राहक का नाम')}
           {field('phone', 'मोबाइल नंबर')}
-          {field('address', 'पता')}
-          {field('notes', 'नोट')}
-          {field('openingBalance', 'शुरुआती बकाया (₹)', 'number')}
+          <details
+            open={Boolean(data.address || data.notes || Number(data.openingBalance || 0))}
+            className="rounded-xl border border-slate-200 p-3"
+          >
+            <summary className="cursor-pointer text-sm font-semibold">
+              पता, नोट और शुरुआती बकाया (वैकल्पिक)
+            </summary>
+            <div className="mt-3 space-y-3">
+              {field('address', 'पता')}
+              {field('notes', 'नोट')}
+              {field('openingBalance', 'शुरुआती बकाया (₹)', 'number')}
+            </div>
+          </details>
         </>
       )}
       {draft.resource === 'bills' && draft.operation !== 'update' && (
@@ -364,14 +399,19 @@ export default function DraftReview({
           )}
         </>
       )}
-      <ErrorBox error={error || customers.error || products.error} />
+      {autosave.status && (
+        <p role="status" className="text-xs leading-5 text-slate-600">
+          {autosave.status}
+        </p>
+      )}
+      <ErrorBox error={error || autosave.error || customers.error || products.error} />
       {test && (
         <p className="rounded-xl bg-green-50 p-3 text-xs text-green-800">
           Voice test only. No business record can be saved.
         </p>
       )}
       <button
-        className={`${button} w-full`}
+        className={`${button} min-h-11 w-full`}
         disabled={
           test ||
           disabled ||

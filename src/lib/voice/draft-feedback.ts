@@ -26,7 +26,7 @@ export function incompleteDraftMessage(draft: Draft): string {
     )
       details.push(`${name} की कीमत बताइए या सूची से सामान चुनें`)
   }
-  if (draft.data.customerName && !draft.data.customer)
-    details.push('मौजूदा ग्राहक चुनें या वॉक-इन ग्राहक के रूप में जारी रखें')
+  if (draft.data.customerName && !draft.data.customer && !draft.data.customerDetails)
+    details.push('मौजूदा ग्राहक चुनें, नए ग्राहक का नाम और मोबाइल भरें, या वॉक-इन चुनें')
   return `सेव करने से पहले: ${details.length ? details.join('। ') : 'बिल एडिट करके बाकी जानकारी पूरी करें'}।`
 }

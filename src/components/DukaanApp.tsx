@@ -197,18 +197,22 @@ function VoiceHeader({ go }: { go: Go }) {
   }, [])
   return (
     <header className="voice-topbar">
-      <div className="voice-brand">
+      <div className="voice-brand flex-1">
         <span className="voice-brand-icon">
           <Icon name="store" size={22} />
         </span>
-        <span>
-          <b>Dukaan Dost AI</b>
-          <small>Aapka AI Dukaan Saathi</small>
+        <span className="min-w-0">
+          <b className="truncate">Dukaan Dost AI</b>
+          <small className="truncate">Aapka AI Dukaan Saathi</small>
         </span>
       </div>
-      <div className="voice-topbar-actions">
-        <span className={`voice-connection ${online ? 'is-online' : 'is-offline'}`}>
-          <i /> {online ? 'Online' : 'Offline'}
+      <div className="voice-topbar-actions shrink-0">
+        <span
+          className={`voice-connection ${online ? 'is-online' : 'is-offline'}`}
+          aria-label={online ? 'Online' : 'Offline'}
+        >
+          <i aria-hidden="true" />{' '}
+          <span className="hidden min-[380px]:inline">{online ? 'Online' : 'Offline'}</span>
         </span>
         <button
           type="button"

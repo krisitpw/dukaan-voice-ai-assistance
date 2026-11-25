@@ -345,3 +345,63 @@ test('the existing bottom Voice button starts or mutes voice only when the Voice
   assert.match(muted, /Unmute conversation/)
   assert.match(muted, /aria-pressed="false"/)
 })
+
+test('customer draft review exposes autosave guidance, expandable optional fields and mobile-sized inputs', () => {
+  const html = renderToStaticMarkup(
+    <DraftReview
+      draft={{
+        resource: 'customers',
+        revision: 3,
+        data: { name: 'Customer', phone: '+919000000001' },
+        missing: [],
+        summary: 'Review',
+      }}
+      test={false}
+      onConfirm={async () => {}}
+      onDraftSave={async () => {
+        throw new Error('SSR must not write drafts')
+      }}
+    />,
+  )
+  assert.match(html, /अपने-आप सुरक्षित/)
+  assert.match(html, /text-base/)
+  assert.match(html, /min-h-11/)
+  assert.match(html, /<details class=/)
+  assert.doesNotMatch(html, /<details open/)
+  assert.match(html, /पता, नोट और शुरुआती बकाया/)
+  assert.match(html, /Confirm and save/)
+})
+
+test('voice and manual bill editors use mobile-sized controls and freeze during saves', () => {
+  const voice = renderToStaticMarkup(
+    <BillEditor
+      voicePanel
+      initialItems={[{ name: 'Bag', quantity: 1, unit: 'piece', unitPrice: 10 }]}
+      onVoiceSubmit={async () => {}}
+    />,
+  )
+  const manual = renderToStaticMarkup(<BillEditor />)
+  assert.match(voice, /text-base!/)
+  assert.match(voice, /min-h-11!/)
+  assert.match(manual, /text-base!/)
+  assert.match(manual, /Mobile number \(required\)/)
+  assert.doesNotMatch(manual, /voice-bill-editor/)
+  const locked = renderToStaticMarkup(<BillEditor voicePanel disabled />)
+  assert.match(locked, /inert=""/)
+  assert.match(locked, /aria-busy="true"/)
+  assert.match(locked, /disabled=""[^>]*>Confirm and save bill/)
+})
+
+test('bill customer editing exposes required name/mobile and the existing optional customer fields', () => {
+  const html = renderToStaticMarkup(<BillEditor initialCustomer="अरिहंत" />)
+  assert.match(html, /Customer name \(required\)/)
+  assert.match(html, /Mobile number \(required\)/)
+  const mobile = html.match(/<input[^>]*name="customerPhone"[^>]*>/)?.[0] || ''
+  assert.match(mobile, /type="tel"/)
+  assert.match(mobile, /required=""/)
+  assert.match(html, /Address, notes and opening balance/)
+  assert.match(html, /value="अरिहंत"/)
+  assert.match(html, /Existing customer/)
+  assert.match(html, /Walk-in customer/)
+  assert.doesNotMatch(html, /Customer name \(optional\)/)
+})

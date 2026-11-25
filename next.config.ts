@@ -5,17 +5,28 @@ import { fileURLToPath } from 'url'
 const __filename = fileURLToPath(import.meta.url)
 const dirname = path.dirname(__filename)
 
-const makePublicPreviewOrigin = (() => {
-  const publicURL = process.env.FIGMA_PUBLIC_URL
-  if (!publicURL) return undefined
-
-  try {
-    // Next.js expects host[:port] entries rather than full URL origins.
-    return new URL(publicURL).host
-  } catch {
-    return undefined
+// Trust only explicitly configured hosts, including a standalone HTTPS tunnel.
+// Next's dev check uses hostname; Server Actions uses host (including a port).
+export function configuredPublicOrigins(env: Record<string, string | undefined>) {
+  const urls = [env.FIGMA_PUBLIC_URL, env.APP_PUBLIC_URL, env.NEXT_PUBLIC_SITE_URL].flatMap(
+    (value) => {
+      if (!value) return []
+      try {
+        const url = new URL(value)
+        return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
+          ? [url]
+          : []
+      } catch {
+        return []
+      }
+    },
+  )
+  return {
+    dev: [...new Set(urls.map((url) => url.hostname))],
+    actions: [...new Set(urls.map((url) => url.host))],
   }
-})()
+}
+const publicOrigins = configuredPublicOrigins(process.env)
 
 const nextConfig: NextConfig = {
   distDir: process.env.DUKAAN_TEST_ISOLATION === '1' ? '.next-test' : '.next',
@@ -47,7 +58,7 @@ const nextConfig: NextConfig = {
   // so the Payload `/admin` panel renders blank in the preview iframe.
   // Dev-only - ignored by `next build`.
   //
-  allowedDevOrigins: makePublicPreviewOrigin ? [makePublicPreviewOrigin] : [],
+  allowedDevOrigins: publicOrigins.dev,
   // Prerender source maps add ~100 MB per static build worker
   enablePrerenderSourceMaps: false,
   experimental: {
@@ -56,9 +67,10 @@ const nextConfig: NextConfig = {
     cpus: 2,
     // Payload Admin uses Next Server Actions. In the Make preview proxy, the
     // browser origin is the public sandbox host while `x-forwarded-host` points
-    // at the local dev server. Allow only that exact platform-provisioned host.
+    // at the local dev server. Use the exact configured public hosts, including
+    // the platform-provisioned preview host and standalone tunnel when present.
     serverActions: {
-      allowedOrigins: makePublicPreviewOrigin ? [makePublicPreviewOrigin] : [],
+      allowedOrigins: publicOrigins.actions,
     },
   },
   env: {

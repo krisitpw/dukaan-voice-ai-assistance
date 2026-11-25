@@ -18,7 +18,6 @@ export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'),
   title,
   description,
-  manifest: '/manifest.webmanifest',
   robots: makeSiteSettings.robots?.index === false ? { follow: false, index: false } : undefined,
   icons: favicon ? { icon: favicon } : undefined,
   openGraph: {
@@ -49,6 +48,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang={language}>
       <head>
+        {/* Include the tunnel's accepted-warning cookie when the browser fetches the manifest. */}
+        <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
         {renderHeadCustomCode(customScripts?.headStart, 'head-start')}
         {renderHeadCustomCode(customScripts?.headEnd, 'head-end')}
       </head>
