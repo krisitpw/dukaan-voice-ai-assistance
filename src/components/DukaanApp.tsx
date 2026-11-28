@@ -36,12 +36,14 @@ function Header({
   back,
   onBack,
   onSettings,
+  invoice = false,
 }: {
   title: string
   subtitle?: string
   back?: boolean
   onBack?: () => void
   onSettings?: () => void
+  invoice?: boolean
 }) {
   const [online, setOnline] = useState(true)
   useEffect(() => {
@@ -55,7 +57,9 @@ function Header({
     }
   }, [])
   return (
-    <header className="topbar">
+    <header
+      className={`topbar ${invoice ? 'bg-transparent! px-4! py-5! sm:px-6! [&_h1]:text-2xl! [&_.icon-btn]:size-12! [&_.icon-btn]:rounded-2xl! [&_.icon-btn]:text-[#087c38]! [&_.avatar]:rounded-full! [&_.avatar]:bg-[#087c38]!' : ''}`}
+    >
       <div className="header-title">
         {back && (
           <button className="icon-btn" onClick={onBack} aria-label="Go back">
@@ -94,6 +98,7 @@ export function BottomNav({
   go: (s: Screen) => void
   voiceControls?: VoiceNavControls | null
 }) {
+  const activeScreen = screen === 'invoice' || screen === 'bill-detail' ? 'bills' : screen
   const nav: { id: Screen; label: string; icon: IconName }[] = [
     { id: 'home', label: 'Home', icon: 'home' },
     { id: 'bills', label: 'Bills', icon: 'bill' },
@@ -102,13 +107,62 @@ export function BottomNav({
     { id: 'reports', label: 'Reports', icon: 'chart' },
   ]
   return (
-    <nav className={`bottom-nav ${screen === 'voice' ? 'voice-wide-nav' : ''}`}>
+    <nav className="bottom-nav" aria-label="Shop navigation">
+      {voiceControls && (voiceControls.active || voiceControls.loading) && (
+        <div className="voice-session-dock" aria-label="Conversation controls">
+          <button
+            type="button"
+            className="voice-session-status"
+            aria-label="Open voice conversation"
+            onClick={() => go('voice')}
+          >
+            <span aria-live="polite" aria-atomic="true">
+              {voiceControls.status}
+            </span>
+            <small>{voiceControls.muted ? 'Microphone muted' : 'Voice conversation'}</small>
+          </button>
+          {voiceControls.active && (
+            <>
+              <button
+                type="button"
+                className={`voice-session-mute ${voiceControls.muted ? 'is-muted' : ''}`}
+                aria-label={voiceControls.muted ? 'Unmute conversation' : 'Mute conversation'}
+                aria-pressed={voiceControls.muted}
+                disabled={voiceControls.muteDisabled}
+                onClick={voiceControls.mute}
+              >
+                {voiceControls.muting ? (
+                  <span className="voice-control-spinner" aria-hidden="true" />
+                ) : (
+                  <Icon name={voiceControls.muted ? 'mic-off' : 'mic'} size={21} />
+                )}
+                <small>
+                  {voiceControls.muting ? 'Updating...' : voiceControls.muted ? 'Unmute' : 'Mute'}
+                </small>
+              </button>
+              <button
+                type="button"
+                className="voice-session-stop"
+                aria-label="End conversation"
+                disabled={voiceControls.endDisabled}
+                onClick={voiceControls.end}
+              >
+                <Icon name="stop" size={20} />
+                <small>{voiceControls.phase === 'stopping' ? 'Stopping...' : 'Stop'}</small>
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {nav.map((n) => (
         <button
+          type="button"
           key={n.id}
-          className={`${screen === n.id ? 'active' : ''} ${n.id === 'voice' ? 'voice-nav' : ''}`}
-          aria-current={screen === n.id ? 'page' : undefined}
-          aria-label={n.id === 'voice' && screen === 'voice' ? voiceControls?.label : n.label}
+          className={`${activeScreen === n.id ? 'active' : ''} ${n.id === 'voice' ? `voice-nav ${voiceControls?.active && voiceControls.muted ? 'is-muted' : ''} ${voiceControls?.active || voiceControls?.phase === 'failed' ? `is-${voiceControls.phase}` : ''}` : ''}`}
+          aria-current={activeScreen === n.id ? 'page' : undefined}
+          aria-label={
+            n.id === 'voice' && screen === 'voice' ? voiceControls?.label || n.label : n.label
+          }
           aria-pressed={
             n.id === 'voice' && screen === 'voice'
               ? Boolean(voiceControls?.active && !voiceControls.muted)
@@ -120,19 +174,27 @@ export function BottomNav({
             else go(n.id)
           }}
         >
-          <span className="nav-icon">
-            <Icon
-              name={
-                n.id === 'voice' &&
-                screen === 'voice' &&
-                voiceControls?.active &&
-                voiceControls.muted
-                  ? 'mic-off'
-                  : n.icon
-              }
-            />
+          <span className="nav-icon" aria-hidden="true">
+            {n.id === 'voice' && voiceControls?.loading ? (
+              <span className="voice-control-spinner" />
+            ) : (
+              <Icon
+                name={
+                  n.id === 'voice' && voiceControls?.active && voiceControls.muted
+                    ? 'mic-off'
+                    : n.id === 'voice' && voiceControls?.phase === 'speaking'
+                      ? 'volume'
+                      : n.icon
+                }
+              />
+            )}
           </span>
           <small>{n.label}</small>
+          {n.id === 'voice' && screen === 'voice' && !voiceControls?.active && (
+            <span className="sr-only" aria-live="polite">
+              {voiceControls?.status}
+            </span>
+          )}
         </button>
       ))}
     </nav>
@@ -299,21 +361,15 @@ function Bills({ go }: { go: Go }) {
     />
   )
 }
-function Invoice({
-  go,
-  billId,
-  detail = false,
-}: {
-  go: Go
-  billId: string | null
-  detail?: boolean
-}) {
+function Invoice({ go, billId }: { go: Go; billId: string | null; detail?: boolean }) {
   return (
     <InvoiceModule
       id={billId}
       header={
         <Header
-          title={detail ? 'Bill details' : 'Invoice ready'}
+          title="Bill Details"
+          invoice
+          onSettings={() => go('settings')}
           subtitle="Your shop invoice"
           back
           onBack={() => go('bills')}
@@ -641,7 +697,9 @@ export default function App() {
   if (session === 'signed-out') return <AuthScreen onAuthenticated={() => void loadSession()} />
   return (
     <div className="app-shell">
-      <div className={`app ${screen === 'voice' ? 'voice-app' : ''}`}>
+      <div
+        className={`app ${screen === 'voice' ? 'voice-app' : ''} ${voiceControls?.active || voiceControls?.loading ? 'has-voice-controls' : ''}`}
+      >
         <div key={screen}>{page}</div>
         <Voice
           visible={screen === 'voice'}
@@ -649,9 +707,7 @@ export default function App() {
           onRecordsChanged={recordsChanged}
           onVoiceControlsChange={setVoiceControls}
         />
-        {!['settings', 'customers', 'expenses', 'invoice', 'bill-detail'].includes(screen) && (
-          <BottomNav screen={screen} go={go} voiceControls={voiceControls} />
-        )}
+        <BottomNav screen={screen} go={go} voiceControls={voiceControls} />
       </div>
     </div>
   )

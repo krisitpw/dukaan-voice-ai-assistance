@@ -2,7 +2,7 @@ import { getStore } from '@/lib/mysql/store'
 import { z } from 'zod'
 import { errorResponse, readJson, requireAppUser } from '@/lib/app-auth'
 import { getUserShopId } from '@/collections/access'
-import { getEntitlement, usageSummary } from '@/lib/subscriptions'
+import { getEntitlement, getSubscriptionOverview, usageSummary } from '@/lib/subscriptions'
 import { assertSameOrigin } from '@/lib/platform'
 
 export async function GET() {
@@ -10,7 +10,7 @@ export async function GET() {
     const user = await requireAppUser()
     const shopId = getUserShopId(user)!
     const payload = await getStore()
-    const [shop, entitlement, plans] = await Promise.all([
+    const [shop, entitlement, plans, subscriptionOverview] = await Promise.all([
       payload.findByID({ collection: 'shops', id: shopId, user, overrideAccess: false, depth: 0 }),
       getEntitlement(shopId),
       payload.find({
@@ -20,8 +20,12 @@ export async function GET() {
         sort: 'price',
         overrideAccess: false,
       }),
+      getSubscriptionOverview(shopId),
     ])
-    const usage = await usageSummary(shopId, entitlement.subscription?.startsAt)
+    const usage = await usageSummary(
+      shopId,
+      entitlement.subscription?.startsAt || subscriptionOverview.startsAt,
+    )
     return Response.json(
       {
         ok: true,
@@ -36,6 +40,7 @@ export async function GET() {
         },
         shop,
         ...entitlement,
+        subscriptionOverview,
         plans: plans.docs,
         usage,
       },

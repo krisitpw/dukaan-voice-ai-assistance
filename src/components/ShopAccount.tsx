@@ -1,5 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
+import SubscriptionStatusPanel from './SubscriptionStatusPanel'
+import type { SubscriptionOverview } from '@/lib/subscription-status'
 import PhoneSignIn from './PhoneSignIn'
 import type { Plan, Shop, Subscription } from '@/payload-types'
 import { clearOfflineWorkspace } from '@/lib/offline-store'
@@ -14,6 +16,7 @@ type Account = {
     phoneLinked?: boolean
   }
   shop: Shop
+  subscriptionOverview?: SubscriptionOverview
   plan: Plan | null
   subscription: Subscription | null
   plans: Plan[]
@@ -55,53 +58,13 @@ export default function ShopAccount() {
       )}
       {data && (
         <>
-          <section className="rounded-2xl bg-emerald-50 p-4">
-            <p className="text-xs font-bold uppercase text-emerald-700">Your subscription</p>
-            <h2 className="mt-2 text-xl font-bold">{data.plan?.name || 'Activation required'}</h2>
-            <p className="mt-2 text-xs text-zinc-600">
-              {data.subscription
-                ? `Valid until ${new Date(data.subscription.endsAt).toLocaleDateString('en-IN')}`
-                : 'Your existing records remain available. Contact the administrator to activate a plan.'}
-            </p>
-            {[
-              {
-                label: 'AI requests',
-                used: data.usage.aiRequests,
-                max: data.plan?.aiRequests || 0,
-              },
-              {
-                label: 'Voice minutes (estimated)',
-                used: Math.ceil(data.usage.voiceMinutes),
-                max: data.plan?.voiceMinutes || 0,
-              },
-            ].map((meter) => (
-              <div className="mt-3" key={meter.label}>
-                <p className="flex justify-between text-xs">
-                  <span>{meter.label}</span>
-                  <span>
-                    {meter.used} / {meter.max}
-                  </span>
-                </p>
-                <progress
-                  className="mt-2 h-2 w-full accent-emerald-600"
-                  value={meter.used}
-                  max={meter.max || 1}
-                />
-              </div>
-            ))}
-            <details className="mt-4 text-sm">
-              <summary className="cursor-pointer font-bold">Available plans</summary>
-              {data.plans.map((plan) => (
-                <p className="mt-3 rounded-xl bg-white p-3 text-xs" key={plan.id}>
-                  <b>{plan.name}</b> · ₹{plan.price} / {plan.billingCycle}
-                  <br />
-                  {plan.maxProducts} products · {plan.maxBills} bills
-                  <br />
-                  Contact the administrator for activation or renewal.
-                </p>
-              ))}
-            </details>
-          </section>
+          <SubscriptionStatusPanel
+            plan={data.plan}
+            subscription={data.subscription}
+            overview={data.subscriptionOverview}
+            plans={data.plans}
+            usage={data.usage}
+          />
           <form
             className="space-y-4"
             onSubmit={async (event) => {

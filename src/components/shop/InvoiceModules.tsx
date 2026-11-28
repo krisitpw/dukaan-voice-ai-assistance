@@ -2,17 +2,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Bill, Shop } from '@/payload-types'
 import { money, quantityInUnit } from '@/lib/shop-utils'
-import {
-  shopAPI,
-  useChoices,
-  useRecordUpdates,
-  input,
-  button,
-  Field,
-  ErrorBox,
-  download,
-} from './client'
+import { shopAPI, useChoices, useRecordUpdates, input, button, Field, ErrorBox } from './client'
 import { Icon } from './ShopIcon'
+import { BillDetailsView, type InvoiceAction } from './BillDetailsView'
+import { downloadInvoice, shareInvoice, cancelInvoice } from './invoice-file-actions'
 import InvoiceDeliveryReview from '../voice/InvoiceDeliveryReview'
 import { calculateBillAmounts } from '@/lib/bill-calculations'
 export type BillDraftItem = {
@@ -529,9 +522,17 @@ export function InvoiceModule({ header, id }: { header: React.ReactNode; id: str
   const [bill, setBill] = useState<Bill | null>(null),
     [shop, setShop] = useState<Shop | null>(null),
     [error, setError] = useState(''),
-    [version, setVersion] = useState(0)
+    [version, setVersion] = useState(0),
+    [pending, setPending] = useState<InvoiceAction | null>(null)
+  const pendingRef = useRef(false)
   useRecordUpdates(() => setVersion((value) => value + 1))
   useEffect(() => {
+    setBill(null)
+    setShop(null)
+    setDeliveryOpen(false)
+  }, [id])
+  useEffect(() => {
+    setError('')
     if (!id) return
     let active = true
     Promise.all([shopAPI(`/app-api/data/bills/${id}`), shopAPI('/app-api/shop-settings')])
@@ -548,131 +549,49 @@ export function InvoiceModule({ header, id }: { header: React.ReactNode; id: str
       active = false
     }
   }, [id, version])
+  async function act(action: InvoiceAction) {
+    if (!bill || bill.id !== id || pendingRef.current) return
+    pendingRef.current = true
+    setPending(action)
+    setError('')
+    try {
+      if (action === 'download') await downloadInvoice(bill)
+      else if (action === 'share') await shareInvoice(bill)
+      else if (await cancelInvoice(bill)) setVersion((value) => value + 1)
+    } catch (failure) {
+      if ((failure as Error).name !== 'AbortError') setError((failure as Error).message)
+    } finally {
+      pendingRef.current = false
+      setPending(null)
+    }
+  }
   return (
-    <div>
+    <div className="bill-details-page relative isolate min-h-screen bg-white">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-52 overflow-hidden"
+      >
+        <div className="absolute -top-28 right-[-15%] h-60 w-[90%] rotate-12 rounded-[45%] bg-gradient-to-br from-green-100 to-green-50" />
+      </div>
       {header}
-      <main className="content space-y-4">
+      <main className="content space-y-4 px-4! pb-8! pt-3! sm:px-6!">
         <ErrorBox error={error} retry={() => setVersion((value) => value + 1)} />
         {!id && <p className="empty-state">Select a bill from the bills list first.</p>}
         {id && !bill && !error && <p role="status">Loading invoice…</p>}
-        {bill && (
+        {bill && bill.id === id && (
           <>
-            <article className="rounded-2xl border bg-white p-5">
-              <h2 className="text-xl font-bold">{shop?.name}</h2>
-              <p className="mt-1 whitespace-pre-line text-xs text-zinc-500">{shop?.address}</p>
-              {shop?.gstin && <p className="text-xs text-zinc-500">GSTIN: {shop.gstin}</p>}
-              <div className="my-5 flex justify-between gap-3 text-xs">
-                <span>
-                  {bill.invoiceNumber}
-                  <br />
-                  {new Date(bill.createdAt).toLocaleString('en-IN')}
-                </span>
-                <b>{bill.paymentStatus}</b>
-              </div>
-              <p className="mb-3 text-sm">
-                {typeof bill.customer === 'object' && bill.customer
-                  ? bill.customer.name
-                  : bill.customerName || 'Walk-in customer'}
-              </p>
-              <div className="divide-y">
-                {bill.items.map((item, index) => (
-                  <div key={item.id || index} className="flex justify-between gap-4 py-3 text-sm">
-                    <span>
-                      {item.name}
-                      <small className="block text-zinc-500">
-                        {item.quantity} {item.unit} × {money(item.unitPrice)}
-                      </small>
-                    </span>
-                    <b>{money(Number(item.total || 0))}</b>
-                  </div>
-                ))}
-              </div>
-              <div className="mt-4 space-y-2 border-t pt-4 text-sm">
-                <p className="flex justify-between">
-                  <span>Discount</span>
-                  <span>{money(Number(bill.discount || 0))}</span>
-                </p>
-                <p className="flex justify-between text-lg font-bold">
-                  <span>Total</span>
-                  <span>{money(Number(bill.total || 0))}</span>
-                </p>
-                <p className="flex justify-between">
-                  <span>Balance due</span>
-                  <span>{money(Number(bill.balanceDue || 0))}</span>
-                </p>
-              </div>
-            </article>
+            <BillDetailsView
+              bill={bill}
+              shop={shop}
+              pending={pending}
+              onWhatsApp={() => setDeliveryOpen(true)}
+              onDownload={() => void act('download')}
+              onShare={() => void act('share')}
+              onCancel={() => void act('cancel')}
+            />
             {deliveryOpen && (
               <InvoiceDeliveryReview billId={bill.id} onClose={() => setDeliveryOpen(false)} />
             )}
-            <div className="flex flex-wrap gap-3">
-              <button className={button} onClick={() => setDeliveryOpen(true)}>
-                Review WhatsApp invoice
-              </button>
-              <button
-                className={button}
-                onClick={async () => {
-                  try {
-                    await download(`/app-api/invoices/${bill.id}/pdf`, `${bill.invoiceNumber}.pdf`)
-                  } catch (error) {
-                    setError(String(error))
-                  }
-                }}
-              >
-                Download PDF
-              </button>
-              <button
-                className="rounded-xl border bg-white px-4 py-2 text-sm font-bold"
-                onClick={async () => {
-                  try {
-                    const response = await fetch(`/app-api/invoices/${bill.id}/pdf`)
-                    if (!response.ok) throw new Error('Unable to load the invoice.')
-                    const file = new File([await response.blob()], `${bill.invoiceNumber}.pdf`, {
-                      type: 'application/pdf',
-                    })
-                    if (navigator.canShare?.({ files: [file] }))
-                      await navigator.share({
-                        files: [file],
-                        title: bill.invoiceNumber,
-                      })
-                    else
-                      await download(
-                        `/app-api/invoices/${bill.id}/pdf`,
-                        `${bill.invoiceNumber}.pdf`,
-                      )
-                  } catch (error) {
-                    if ((error as Error).name !== 'AbortError') setError(String(error))
-                  }
-                }}
-              >
-                Share invoice file
-              </button>
-              {bill.paymentStatus !== 'cancelled' && (
-                <button
-                  className="px-3 text-xs font-bold text-red-600"
-                  onClick={async () => {
-                    if (
-                      !confirm(
-                        'Cancel this bill and return its catalog items to stock? Existing payments remain in the audit history.',
-                      )
-                    )
-                      return
-                    try {
-                      await shopAPI(
-                        `/app-api/data/bills/${bill.id}`,
-                        { paymentStatus: 'cancelled' },
-                        'PATCH',
-                      )
-                      setVersion((value) => value + 1)
-                    } catch (error) {
-                      setError(String(error))
-                    }
-                  }}
-                >
-                  Cancel bill
-                </button>
-              )}
-            </div>
           </>
         )}
       </main>

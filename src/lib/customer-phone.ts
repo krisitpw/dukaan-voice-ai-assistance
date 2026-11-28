@@ -26,3 +26,23 @@ export function customerPhoneCandidates(raw: string) {
     ]),
   ]
 }
+
+/** Prefix-only search variants; retain indexed lookups without normalizing every stored row. */
+export function customerPhonePrefixes(raw: string) {
+  const value = raw
+    .normalize('NFKC')
+    .replace(/[०-९]/g, (d) => String('०१२३४५६७८९'.indexOf(d)))
+    .trim()
+  if (!/^[+\d\s().-]+$/.test(value)) return [raw.trim()]
+  const digits = value.replace(/\D/g, '')
+  if (!digits) return [raw.trim()]
+  return [
+    ...new Set([
+      raw.trim(),
+      value.startsWith('+') ? `+${digits}` : digits,
+      ...(!value.startsWith('+')
+        ? [`+${digits}`, `+91${digits.startsWith('0') ? digits.slice(1) : digits}`]
+        : []),
+    ]),
+  ]
+}

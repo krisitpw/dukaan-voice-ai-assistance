@@ -14,7 +14,7 @@ import DraftReview from './DraftReview'
 import InvoiceDeliveryReview from './InvoiceDeliveryReview'
 import AIAvatar, { type AvatarState } from './AIAvatar'
 import LiveTranscript from './LiveTranscript'
-import type { VoiceNavControls } from './voice-controls'
+import { voiceControlState, type VoiceNavControls } from './voice-controls'
 import VoiceBillPanel from './VoiceBillPanel'
 import ShopAccount from '../ShopAccount'
 import SessionRecoveryNotice from './SessionRecoveryNotice'
@@ -637,8 +637,9 @@ export default function VoiceAITest({
       micPending.current = false
     }
   }
+  const startPending = useRef(false)
   async function start(selected: VoiceEngine = engine, comparison?: string, resumeId?: string) {
-    if (busy || active.current || !engines) return
+    if (startPending.current || busy || active.current || !engines) return
     if (embedded && draftRef.current && !lastSessionId.current && !session && !resumeId) {
       setError('Finish or cancel the saved bill draft before starting another voice task.')
       return
@@ -647,12 +648,14 @@ export default function VoiceAITest({
       setError(engines[selected].issues.join(' '))
       return
     }
+    startPending.current = true
     pauseSamples()
     setBusy(true)
     try {
       await draftFlush.current?.()
     } catch (failure) {
       setError((failure as Error).message)
+      startPending.current = false
       setBusy(false)
       return
     }
@@ -949,6 +952,7 @@ export default function VoiceAITest({
       rtc.current = null
       if (created && active.current) setSession(created)
     } finally {
+      startPending.current = false
       if (alive.current && lifetime === epoch.current) setBusy(false)
     }
   }
@@ -1014,6 +1018,10 @@ export default function VoiceAITest({
     const operation = (async () => {
       const value = active.current
       if (!value) return true
+      setBusy(true)
+      voiceSaveIntent.current.clear()
+      if (voiceSaveTimeout.current) clearTimeout(voiceSaveTimeout.current)
+      setSaveStatus('')
       if (listenRetry.current) clearTimeout(listenRetry.current)
       recorder.current?.cancel()
       recorder.current = null
@@ -1069,6 +1077,11 @@ export default function VoiceAITest({
         setDraft(null)
       }
       if (clearDraft) setReview(false)
+      setMuted(false)
+      setProcessing(false)
+      setToolExecuting(false)
+      setTransportReconnecting(false)
+      setError('')
       setStatus('Disconnected')
       setBusy(false)
       return true
@@ -1078,6 +1091,7 @@ export default function VoiceAITest({
       return await operation
     } finally {
       ending.current = null
+      if (alive.current) setBusy(false)
     }
   }
   async function switchEngine(next: VoiceEngine) {
@@ -1357,24 +1371,61 @@ export default function VoiceAITest({
   const latestAssistantMessage = [...messages]
     .reverse()
     .find((message) => message.role === 'assistant')?.text
+  const navState = voiceControlState({
+    active: Boolean(session),
+    busy,
+    stopping: Boolean(ending.current),
+    failed: Boolean(error) && !busy && !liveReady && !transportReconnecting,
+    connected: session?.engine === 'sarvam' ? Boolean(session) : clientConnected,
+    microphone:
+      session?.engine === 'sarvam' ? recording || muted : microphone.startsWith('Allowed'),
+    agent: session?.engine === 'sarvam' ? Boolean(session) : agent,
+    muted,
+    speaking,
+    processing,
+    toolExecuting,
+    reconnecting: transportReconnecting,
+  })
+  const controlActions = useRef({ primary: () => {}, mute: () => {}, end: () => {} })
+  controlActions.current = {
+    primary: () => {
+      if (active.current && navState.phase === 'failed') void retryVoice()
+      else if (active.current) void toggleMute()
+      else void start(engine, undefined, recoverSessionId || undefined)
+    },
+    mute: () => {
+      void toggleMute()
+    },
+    end: () => {
+      void end(false).catch((failure) => setError((failure as Error).message))
+    },
+  }
   useEffect(() => {
     if (!embedded || !onControlsChange) return
     onControlsChange({
+      ...navState,
       disabled:
         busy ||
         muting ||
         (!session && (!engines || (!recoverSessionId && (issues.length > 0 || usageLimited)))),
       active: Boolean(session),
       muted,
-      label: session
-        ? muted
-          ? 'Unmute conversation'
-          : 'Mute conversation'
-        : 'Start voice assistant',
-      primary: () => {
-        if (session) void toggleMute()
-        else void start(engine, undefined, recoverSessionId || undefined)
-      },
+      muting,
+      muteDisabled: !session || busy || muting || (!clientConnected && session.engine === 'agora'),
+      endDisabled: !session || busy || muting,
+      label:
+        navState.phase === 'failed'
+          ? 'Retry voice assistant'
+          : session
+            ? muted
+              ? 'Unmute conversation'
+              : 'Mute conversation'
+            : error
+              ? 'Retry voice assistant'
+              : 'Start voice assistant',
+      primary: () => controlActions.current.primary(),
+      mute: () => controlActions.current.mute(),
+      end: () => controlActions.current.end(),
     })
   }, [
     embedded,
@@ -1387,86 +1438,21 @@ export default function VoiceAITest({
     recoverSessionId,
     issues.length,
     usageLimited,
-    engine,
-    language,
-    mode,
+    error,
+    clientConnected,
+    navState.phase,
+    navState.status,
+    navState.loading,
   ])
   useEffect(() => () => onControlsChange?.(null), [onControlsChange])
   const displayedReply =
     assistantReply || panelContent.response || latestAgentTranscript || latestAssistantMessage
-  if (embedded && !visible) {
-    if (!session && !busy) return null
-    return (
-      <aside
-        className="fixed inset-x-3 bottom-24 z-40 mx-auto flex max-w-lg items-center gap-3 rounded-2xl border border-green-200 bg-white p-3 shadow-xl"
-        aria-label="Ongoing shop conversation"
-      >
-        <button
-          type="button"
-          className="min-w-0 flex-1 text-left"
-          onClick={() => onNavigate?.('voice')}
-        >
-          <b className="block text-sm text-green-800">
-            {muted ? 'माइक बंद है' : session ? 'बातचीत जारी है' : 'आपका ड्राफ्ट तैयार है'}
-          </b>
-          <span className="block truncate text-xs text-slate-500">
-            {error || assistantReply || 'दुकान साथी खोलें'}
-          </span>
-        </button>
-        {session && (
-          <button
-            type="button"
-            className="min-h-11 rounded-xl border px-3 text-xs font-bold"
-            onClick={() => void toggleMute()}
-            disabled={busy}
-            aria-label={muted ? 'Unmute conversation' : 'Mute conversation'}
-          >
-            {muted ? 'माइक चालू' : 'म्यूट'}
-          </button>
-        )}
-        <button
-          type="button"
-          className="size-11 rounded-full text-xl text-red-600"
-          onClick={() => void end(false)}
-          disabled={busy || !session}
-          aria-label="Close conversation"
-        >
-          ×
-        </button>
-      </aside>
-    )
-  }
+  if (embedded && !visible) return null
   if (embedded) {
     const displayedDraft = draft
     return (
       <main className="voice-reference-screen">
         <h1 className="sr-only">Live AI Voice</h1>
-        <div
-          className="mb-3 flex items-center justify-center gap-2"
-          aria-label="Live conversation controls"
-        >
-          <button
-            type="button"
-            aria-label={muted ? 'Unmute conversation' : 'Mute conversation'}
-            aria-pressed={muted}
-            title={muted ? 'Unmute conversation' : 'Mute conversation'}
-            disabled={!session || busy || muting}
-            onClick={() => void toggleMute()}
-            className="grid size-11 place-items-center rounded-full border border-green-200 bg-white text-green-800 disabled:opacity-40"
-          >
-            <Icon name={muted ? 'mic' : 'mic-off'} size={21} />
-          </button>
-          <button
-            type="button"
-            aria-label="Close conversation"
-            title="Close conversation"
-            disabled={!session || busy}
-            onClick={() => void end(false)}
-            className="grid size-11 place-items-center rounded-full border border-slate-200 bg-white text-red-600 disabled:opacity-40"
-          >
-            ×
-          </button>
-        </div>
         <div className="voice-reference-grid">
           <section className="voice-assistant-column" aria-label="Dukaan AI voice assistant">
             <div className="voice-avatar-stage">

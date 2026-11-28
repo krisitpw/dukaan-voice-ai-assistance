@@ -48,6 +48,23 @@ export async function saveLocal<T extends { id: string | number }>(store: string
   })
 }
 
+/** Remove only an explicitly deleted owned record from the current offline workspace. */
+export async function removeLocalRecord(store: string, id: string | number) {
+  const db = await openDatabase()
+  const transaction = db.transaction(store, 'readwrite')
+  transaction.objectStore(store).delete(id)
+  return new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => {
+      db.close()
+      resolve()
+    }
+    transaction.onerror = () => {
+      db.close()
+      reject(transaction.error)
+    }
+  })
+}
+
 export async function readLocal<T>(store: string): Promise<T[]> {
   const db = await openDatabase()
   const request = db.transaction(store).objectStore(store).getAll()

@@ -1,5 +1,6 @@
 import { getStore, type MySQLStore } from '@/lib/mysql/store'
 import { ApiError } from './app-auth'
+import { subscriptionState, type SubscriptionOverview } from './subscription-status'
 import type { Shop } from '@/payload-types'
 
 export async function getEntitlement(shop: string | number, store?: MySQLStore) {
@@ -23,6 +24,36 @@ export async function getEntitlement(shop: string | number, store?: MySQLStore) 
   const plan =
     subscription?.plan && typeof subscription.plan === 'object' ? subscription.plan : null
   return { subscription, plan: plan?.active !== false ? plan : null }
+}
+
+/** Display metadata only; never substitute an expired assignment for an entitlement. */
+export async function getSubscriptionOverview(
+  shop: string | number,
+  store?: MySQLStore,
+): Promise<SubscriptionOverview> {
+  const payload = store || (await getStore())
+  const entitlement = await getEntitlement(shop, payload)
+  const subscription =
+    entitlement.subscription ||
+    (
+      await payload.find({
+        collection: 'subscriptions',
+        depth: 1,
+        limit: 1,
+        sort: '-endsAt',
+        overrideAccess: true,
+        where: { shop: { equals: shop } },
+      })
+    ).docs[0] ||
+    null
+  const plan =
+    subscription?.plan && typeof subscription.plan === 'object' ? subscription.plan : null
+  return {
+    state: subscriptionState(subscription, Boolean(plan) && plan?.active !== false),
+    ...(subscription
+      ? { startsAt: subscription.startsAt, endsAt: subscription.endsAt, planName: plan?.name }
+      : {}),
+  }
 }
 
 export async function requireFeature(

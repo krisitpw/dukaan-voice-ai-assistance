@@ -56,3 +56,7 @@ uploads/
 coverage/
 
 /.next-test/
+
+# Synthetic PDF previews and render QA (regenerate with preview-invoice-pdf.ts).
+/output/pdf/
+/tmp/pdfs/

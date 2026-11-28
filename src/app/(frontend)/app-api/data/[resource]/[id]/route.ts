@@ -91,6 +91,7 @@ export async function DELETE(
 ) {
   try {
     const user = await requireAppUser()
+    enforceRateLimit(`write:${user.id}`, 60)
     const { resource: raw, id } = await context.params
     const resource = resolve(raw)
     if (resource === 'bills' || resource === 'payments')
@@ -100,8 +101,10 @@ export async function DELETE(
         'Financial records cannot be deleted. Cancel or refund them instead.',
       )
     const payload = await getStore()
-    await payload.delete({ collection: resource, id, user, overrideAccess: false })
-    await writeAudit({ user, action: 'delete', resource, resourceId: id, request })
+    await payload.withShopLock(shopOf(user), async (tx) => {
+      await tx.delete({ collection: resource, id, user, overrideAccess: false })
+      await writeAudit({ store: tx, user, action: 'delete', resource, resourceId: id, request })
+    })
     return Response.json({ ok: true })
   } catch (error) {
     return errorResponse(error)

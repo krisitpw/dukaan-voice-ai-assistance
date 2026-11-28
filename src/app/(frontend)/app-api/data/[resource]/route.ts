@@ -6,6 +6,7 @@ import { enforceRateLimit } from '@/lib/rate-limit'
 import { resolveBillCustomer } from '@/lib/bill-customer'
 import { billDraftSchema } from '@/lib/bill-customer-fields'
 import { schemas } from '@/lib/mysql/schema'
+import { customerPhonePrefixes } from '@/lib/customer-phone'
 
 const resources = {
   products: [
@@ -73,7 +74,16 @@ export async function GET(request: Request, context: RouteContext<'/app-api/data
                 ? ['invoiceNumber', 'customerName']
                 : []
       if (fields.length)
-        filters.push({ or: fields.map((field) => ({ [field]: { starts_with: search } })) })
+        filters.push({
+          or: [
+            ...fields.map((field) => ({ [field]: { starts_with: search } })),
+            ...(resource === 'customers'
+              ? customerPhonePrefixes(search)
+                  .filter((phone) => phone !== search)
+                  .map((phone) => ({ phone: { starts_with: phone } }))
+              : []),
+          ],
+        })
     }
     const status = url.searchParams.get('status')
     if (resource === 'bills' && status) {

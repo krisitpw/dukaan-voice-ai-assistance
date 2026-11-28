@@ -47,9 +47,9 @@ test('shop voice mode keeps provider diagnostics out of the minimal assistant sc
     html,
     /दुकान साथी का जवाब|voice-ai-response|voice-control-dock|voice-microphone/,
   )
-  assert.match(html, /Live conversation controls|Mute conversation/)
+  assert.doesNotMatch(html, /Live conversation controls|Mute conversation/)
   assert.doesNotMatch(html, /Live Speech to Text|AI Response/)
-  assert.match(html, /Close conversation/)
+  assert.doesNotMatch(html, /Close conversation/)
 })
 test('an existing session offers reconnect and close instead of an unresolvable retry', () => {
   const html = renderToStaticMarkup(
@@ -275,7 +275,7 @@ test('shop voice exposes live controls without the retired dictation mode or for
     html,
     /Wispr|Voice Dictation|dictation-command|Process command|Submitted text|Voice input mode/,
   )
-  assert.match(html, /Mute conversation|Close conversation/)
+  assert.doesNotMatch(html, /Mute conversation|Close conversation/)
 })
 
 test('an empty live bill explains what to say instead of showing the raw schema error', () => {
@@ -305,6 +305,14 @@ test('the existing bottom Voice button starts or mutes voice only when the Voice
     active: false,
     muted: false,
     disabled: false,
+    mute: () => {},
+    end: () => {},
+    muteDisabled: false,
+    endDisabled: false,
+    muting: false,
+    phase: 'idle' as const,
+    status: 'Ready',
+    loading: false,
     label: 'Start voice assistant',
     primary: () => {
       primary++
@@ -404,4 +412,156 @@ test('bill customer editing exposes required name/mobile and the existing option
   assert.match(html, /Existing customer/)
   assert.match(html, /Walk-in customer/)
   assert.doesNotMatch(html, /Customer name \(optional\)/)
+})
+
+function findButtons(node: ReactElement): ReactElement<any>[] {
+  const props = node.props as { children?: any }
+  return [
+    ...(node.type === 'button' ? [node] : []),
+    ...Children.toArray(props.children).flatMap((child) =>
+      typeof child === 'object' && child && 'props' in child
+        ? findButtons(child as ReactElement)
+        : [],
+    ),
+  ]
+}
+const navFixture = () => ({
+  active: true,
+  muted: false,
+  disabled: false,
+  label: 'Mute conversation',
+  primary: () => {},
+  mute: () => {},
+  end: () => {},
+  muteDisabled: false,
+  endDisabled: false,
+  muting: false,
+  phase: 'listening' as const,
+  status: 'Listening',
+  loading: false,
+})
+test('bottom session controls invoke mute/unmute and end callbacks on all shop sections', () => {
+  let mute = 0,
+    end = 0
+  for (const muted of [false, true]) {
+    const controls = {
+      ...navFixture(),
+      muted,
+      mute: () => {
+        mute++
+      },
+      end: () => {
+        end++
+      },
+    }
+    const tree = BottomNav({ screen: 'stock', go: () => {}, voiceControls: controls })
+    const buttons = findButtons(tree)
+    buttons
+      .find(
+        (button) =>
+          button.props['aria-label'] === (muted ? 'Unmute conversation' : 'Mute conversation'),
+      )!
+      .props.onClick()
+    buttons.find((button) => button.props['aria-label'] === 'End conversation')!.props.onClick()
+    const html = renderToStaticMarkup(tree)
+    assert.match(html, /Conversation controls/)
+    assert.match(html, new RegExp('aria-pressed="' + muted + '"'))
+    assert.equal((html.match(/End conversation/g) || []).length, 1)
+  }
+  assert.equal(mute, 2)
+  assert.equal(end, 2)
+})
+test('microphone spinner, status and disabled operations follow startup and session state', () => {
+  for (const [phase, status, active] of [
+    ['starting', 'Starting...', false],
+    ['connecting', 'Connecting...', true],
+    ['waiting', 'Connecting assistant...', true],
+    ['processing', 'Processing...', true],
+    ['working', 'Working...', true],
+    ['reconnecting', 'Reconnecting...', true],
+    ['stopping', 'Stopping...', true],
+  ] as const) {
+    const controls = {
+      ...navFixture(),
+      active,
+      label: active ? 'Mute conversation' : 'Start voice assistant',
+      phase,
+      status,
+      loading: true,
+      disabled: true,
+      muteDisabled: true,
+      endDisabled: true,
+    }
+    const tree = BottomNav({ screen: 'voice', go: () => {}, voiceControls: controls })
+    const html = renderToStaticMarkup(tree)
+    assert.match(html, /voice-control-spinner/)
+    assert(html.includes(status))
+    const buttons = findButtons(tree)
+    const mic = buttons.find((button) => String(button.props.className).includes('voice-nav'))!
+    assert.equal(mic.props.disabled, true)
+    if (!active) assert.doesNotMatch(html, /End conversation|Mute conversation/)
+    else
+      assert.equal(
+        buttons.find((button) => button.props['aria-label'] === 'End conversation')!.props.disabled,
+        true,
+      )
+  }
+  const muting = renderToStaticMarkup(
+    <BottomNav
+      screen="voice"
+      go={() => {}}
+      voiceControls={{ ...navFixture(), muting: true, muteDisabled: true }}
+    />,
+  )
+  assert.match(muting, /Updating.../)
+  assert.match(muting, /voice-control-spinner/)
+})
+test('Voice navigation stays consistent without recording on another section, and ended controls disappear', () => {
+  for (const screen of ['home', 'bills', 'voice', 'stock', 'reports'] as const) {
+    let starts = 0
+    const controls = {
+      ...navFixture(),
+      primary: () => {
+        starts++
+      },
+    }
+    const tree = BottomNav({ screen, go: () => {}, voiceControls: controls })
+    const mic = findButtons(tree).find((button) =>
+      String(button.props.className).includes('voice-nav'),
+    )!
+    const html = renderToStaticMarkup(mic)
+    assert.match(html, /nav-icon/)
+    assert.match(html, /Voice/)
+    mic.props.onClick()
+    assert.equal(starts, screen === 'voice' ? 1 : 0)
+  }
+  const ended = renderToStaticMarkup(
+    <BottomNav
+      screen="voice"
+      go={() => {}}
+      voiceControls={{
+        ...navFixture(),
+        active: false,
+        muted: true,
+        phase: 'idle',
+        status: 'Ready',
+      }}
+    />,
+  )
+  assert.doesNotMatch(ended, /Conversation controls|is-muted|is-listening|voice-control-spinner/)
+  const failed = renderToStaticMarkup(
+    <BottomNav
+      screen="voice"
+      go={() => {}}
+      voiceControls={{
+        ...navFixture(),
+        active: false,
+        phase: 'failed',
+        status: 'Voice needs attention',
+        label: 'Retry voice assistant',
+      }}
+    />,
+  )
+  assert.match(failed, /Retry voice assistant/)
+  assert.doesNotMatch(failed, /Conversation controls|voice-control-spinner/)
 })

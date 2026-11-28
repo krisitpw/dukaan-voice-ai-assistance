@@ -1159,10 +1159,50 @@ export class MySQLStore {
     collection(o.collection)
     scope(o, 'delete')
     return this.transaction(async (store) => {
-      const before = await store.findByID({ ...o, depth: 0 })
       const shop = ownShop(o.user)
       if (shop) await store.lockShop(shop)
-      await store.write(`DELETE FROM \`${tables[o.collection]}\` WHERE id=?`, [String(o.id)])
+      const before = await store.findByID({ ...o, depth: 0 })
+      if (o.collection === 'customers') {
+        const customer = before as unknown as { shop: string; openingBalance?: number }
+        if (!shop) await store.lockShop(customer.shop)
+        const [lockedCustomer] = await store.rows(
+          'SELECT openingBalance FROM dukaan_customers WHERE id=? AND shop=? FOR UPDATE',
+          [String(o.id), customer.shop],
+        )
+        if (!lockedCustomer) throw new ApiError(404, 'NOT_FOUND', 'Customer not found.')
+        const [history] = await store.rows(
+          `SELECT
+          EXISTS(SELECT 1 FROM dukaan_bills WHERE shop=? AND customer=?) AS bills,
+          EXISTS(SELECT 1 FROM dukaan_payments WHERE shop=? AND customer=?) AS payments,
+          EXISTS(SELECT 1 FROM dukaan_invoice_deliveries WHERE shop=? AND customer=?) AS deliveries`,
+          [customer.shop, String(o.id), customer.shop, String(o.id), customer.shop, String(o.id)],
+        )
+        if (
+          Number(lockedCustomer?.openingBalance || 0) !== 0 ||
+          Number(history.bills) ||
+          Number(history.payments) ||
+          Number(history.deliveries)
+        )
+          throw new ApiError(
+            409,
+            'CUSTOMER_HAS_HISTORY',
+            'This customer has bills, payment/delivery history or an opening balance and cannot be deleted. Their invoice and ledger history is protected. You can still edit their details.',
+          )
+      }
+      try {
+        await store.write(`DELETE FROM \`${tables[o.collection]}\` WHERE id=?`, [String(o.id)])
+      } catch (failure) {
+        if (
+          o.collection === 'customers' &&
+          (failure as { code?: string }).code === 'ER_ROW_IS_REFERENCED_2'
+        )
+          throw new ApiError(
+            409,
+            'CUSTOMER_HAS_HISTORY',
+            'This customer is referenced by existing records and cannot be deleted. Their history is protected.',
+          )
+        throw failure
+      }
       return before
     })
   }

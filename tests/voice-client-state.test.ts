@@ -1,3 +1,4 @@
+import { voiceControlState } from '../src/components/voice/voice-controls'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createConversationGate, conversationStatus } from '../src/lib/voice/client-state'
@@ -58,4 +59,46 @@ test('Indian customer phones normalize while explicit international country code
     assert.equal(customerPhone(value), '+919876543210')
   assert.equal(customerPhone('+1 (415) 555-0123'), '+14155550123')
   assert.equal(customerPhone('Ramesh'), 'Ramesh')
+})
+
+test('bottom microphone projects observed connection and activity states without inventing a session', () => {
+  const base = {
+    active: true,
+    busy: false,
+    stopping: false,
+    failed: false,
+    connected: true,
+    microphone: true,
+    agent: true,
+    muted: false,
+    speaking: false,
+    processing: false,
+    toolExecuting: false,
+    reconnecting: false,
+  }
+  const cases = [
+    [{ active: false }, 'idle', false],
+    [{ active: false, busy: true }, 'starting', true],
+    [{ connected: false }, 'connecting', true],
+    [{ microphone: false }, 'connecting', true],
+    [{ agent: false }, 'waiting', true],
+    [{}, 'listening', false],
+    [{ muted: true }, 'muted', false],
+    [{ processing: true }, 'processing', true],
+    [{ toolExecuting: true, processing: true }, 'working', true],
+    [{ speaking: true, processing: true }, 'speaking', false],
+    [{ reconnecting: true }, 'reconnecting', true],
+    [{ failed: true }, 'failed', false],
+    [{ stopping: true }, 'stopping', true],
+    [{ active: false, reconnecting: true, muted: true }, 'idle', false],
+  ] as const
+  for (const [override, phase, loading] of cases) {
+    const result = voiceControlState({ ...base, ...override })
+    assert.equal(result.phase, phase)
+    assert.equal(result.loading, loading)
+    assert(result.status)
+  }
+  const failed = voiceControlState({ ...base, active: false, failed: true })
+  assert.equal(failed.loading, false)
+  assert.equal(voiceControlState({ ...base, active: false, failed: false }).phase, 'idle')
 })

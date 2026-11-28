@@ -1,6 +1,8 @@
 'use client'
 import { Icon } from './ShopIcon'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { CustomerCard, DeleteCustomerConfirmation, customerPageAfterDelete } from './CustomerCard'
+import { removeLocalRecord } from '@/lib/offline-store'
 import type { Customer, Product, Expense, Bill, Payment } from '@/payload-types'
 import { money, localDateTime, periodRange, type Period } from '@/lib/shop-utils'
 import {
@@ -100,11 +102,14 @@ export function RecordEditor({
 }) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState('')
+  const submitting = useRef(false)
   return (
     <form
-      className="grid grid-cols-1 gap-4 sm:grid-cols-2"
+      className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${resource === 'customers' ? '[&_input]:min-h-11! [&_input]:text-base! sm:[&_input]:text-sm!' : ''}`}
       onSubmit={async (event) => {
         event.preventDefault()
+        if (submitting.current) return
+        submitting.current = true
         setBusy(true)
         setError('')
         try {
@@ -129,6 +134,7 @@ export function RecordEditor({
         } catch (error) {
           setError(error instanceof Error ? error.message : 'Unable to save.')
         } finally {
+          submitting.current = false
           setBusy(false)
         }
       }}
@@ -190,11 +196,15 @@ export function RecordEditor({
                   maxLength={
                     spec.type === 'number'
                       ? undefined
-                      : spec.name === 'notes'
-                        ? 1000
-                        : spec.name === 'address'
-                          ? 500
-                          : 180
+                      : resource === 'customers' && spec.name === 'phone'
+                        ? 20
+                        : resource === 'customers' && spec.name === 'name'
+                          ? 140
+                          : spec.name === 'notes'
+                            ? 1000
+                            : spec.name === 'address'
+                              ? 500
+                              : 180
                   }
                   disabled={busy}
                 />
@@ -544,6 +554,7 @@ export function CustomerLedger({
     [pay, setPay] = useState(false),
     [version, setVersion] = useState(0)
   useEffect(() => {
+    setError('')
     let active = true
     shopAPI<Ledger>(`/app-api/customers/${customer.id}/ledger`)
       .then((data) => {
@@ -624,19 +635,42 @@ export function CustomersModule({
     [page, setPage] = useState(1),
     [editing, setEditing] = useState<Customer | null | undefined>(),
     [ledger, setLedger] = useState<Customer | null>(null)
+  const [deleting, setDeleting] = useState<Customer | null>(null),
+    [deletePending, setDeletePending] = useState(false),
+    [deleteError, setDeleteError] = useState(''),
+    [notice, setNotice] = useState('')
+  const deleteInFlight = useRef(false)
   const list = useList('customers', `search=${encodeURIComponent(search)}`, page)
+  useEffect(() => {
+    if (!list.loading && !list.error && !list.offline && page > Math.max(1, list.totalPages))
+      setPage(Math.max(1, list.totalPages))
+  }, [list.loading, list.error, list.offline, list.totalPages, page])
+  async function confirmDelete() {
+    if (!deleting || deleteInFlight.current || list.offline) return
+    deleteInFlight.current = true
+    setDeletePending(true)
+    setDeleteError('')
+    try {
+      await shopAPI(`/app-api/data/customers/${deleting.id}`, undefined, 'DELETE')
+      await removeLocalRecord('customers', deleting.id).catch(() => {})
+      setDeleting(null)
+      setNotice('Customer deleted successfully.')
+      setPage(customerPageAfterDelete(page, list.docs.length))
+      list.refresh()
+    } catch (failure) {
+      setDeleteError((failure as Error).message)
+    } finally {
+      deleteInFlight.current = false
+      setDeletePending(false)
+    }
+  }
   return (
     <div>
       {header}
       <main className="content space-y-4">
-        <ModuleIntro
-          title="Your customers"
-          description="People, payments and everything in between."
-          icon="user"
-        />
         <div className="flex flex-wrap gap-3">
           <input
-            className={`${input} flex-1`}
+            className={`${input} flex-1 text-base! sm:text-sm!`}
             aria-label="Search customers"
             placeholder="Search name or phone"
             value={search}
@@ -645,49 +679,76 @@ export function CustomersModule({
               setPage(1)
             }}
           />
-          <button className={button} onClick={() => setEditing(null)}>
-            <Icon name="plus" size={16} /> Add customer
+          <button
+            type="button"
+            className={button}
+            onClick={() => {
+              setNotice('')
+              setEditing(null)
+            }}
+          >
+            <Icon name="plus" size={16} />
+            Add customer
           </button>
         </div>
+        {notice && (
+          <p role="status" className="rounded-xl bg-green-50 p-3 text-sm text-green-800">
+            {notice}
+          </p>
+        )}
         <ListState {...list} retry={list.refresh} />
-        <section className="divide-y divide-[var(--line)] overflow-hidden rounded-[20px] border bg-white shadow-[0_3px_16px_#18322004]">
+        <section
+          aria-label="Customer list"
+          className="space-y-3 rounded-[18px] border border-[#e2e7e3] bg-white p-3 sm:p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-[#17291e]">Customers</h2>
+            <span className="rounded-full bg-[#e8f8ee] px-2 py-1 text-[11px] font-medium text-[#087c38]">
+              Your customers
+            </span>
+          </div>
           {list.docs.map((customer) => (
-            <article key={customer.id} className="p-4 sm:p-5">
-              <button
-                className="flex w-full justify-between gap-3 text-left"
-                onClick={() => setLedger(customer)}
-              >
-                <span className="customer-avatar">{customer.name.slice(0, 2).toUpperCase()}</span>
-                <span className="min-w-0 flex-1">
-                  <b className="text-sm font-extrabold">{customer.name}</b>
-                  <small className="mt-1 block text-zinc-500">{customer.phone}</small>
-                </span>
-                <span className="flex items-center gap-1 self-center text-[10px] font-bold text-[var(--green-dark)]">
-                  Ledger <Icon name="chevron" size={15} />
-                </span>
-              </button>
-              <button
-                className="mt-3 text-xs font-bold text-zinc-500"
-                onClick={() => setEditing(customer)}
-              >
-                Edit customer
-              </button>
-            </article>
+            <CustomerCard
+              key={customer.id}
+              customer={customer}
+              onLedger={() => setLedger(customer)}
+              onEdit={() => {
+                setNotice('')
+                setEditing(customer)
+              }}
+              onDelete={() => {
+                setDeleteError('')
+                setDeleting(customer)
+              }}
+              deleteDisabled={deletePending || list.offline}
+            />
           ))}
           {!list.loading && !list.error && !list.docs.length && (
             <EmptyState
               icon="user"
-              title="Know your customers better"
-              description="Add a customer to keep their bills, payments and balance together."
+              title={search.trim() ? 'No customers found' : 'Know your customers better'}
+              description={
+                search.trim()
+                  ? 'Try another customer name or phone number.'
+                  : 'Add a customer to keep their bills, payments and balance together.'
+              }
               action={
-                <button className={button} onClick={() => setEditing(null)}>
-                  <Icon name="plus" size={15} /> Add customer
-                </button>
+                search.trim() ? undefined : (
+                  <button type="button" className={button} onClick={() => setEditing(null)}>
+                    <Icon name="plus" size={15} />
+                    Add customer
+                  </button>
+                )
               }
             />
           )}
         </section>
-        <Pager page={page} pages={list.totalPages} total={list.totalDocs} onPage={setPage} />
+        <Pager
+          page={page}
+          pages={Math.max(1, list.totalPages)}
+          total={list.totalDocs}
+          onPage={setPage}
+        />
       </main>
       {editing !== undefined && (
         <Modal
@@ -695,9 +756,11 @@ export function CustomersModule({
           close={() => setEditing(undefined)}
         >
           <RecordEditor
+            key={editing?.id || 'new'}
             resource="customers"
             record={editing as unknown as Data | undefined}
             onSaved={() => {
+              setNotice(editing ? 'Customer updated successfully.' : 'Customer added successfully.')
               setEditing(undefined)
               list.refresh()
             }}
@@ -708,6 +771,17 @@ export function CustomersModule({
         <Modal title={`${ledger.name} · ledger`} close={() => setLedger(null)}>
           <CustomerLedger customer={ledger} onBill={onBill} />
         </Modal>
+      )}
+      {deleting && (
+        <DeleteCustomerConfirmation
+          customer={deleting}
+          pending={deletePending}
+          error={deleteError}
+          onCancel={() => {
+            if (!deleteInFlight.current) setDeleting(null)
+          }}
+          onConfirm={() => void confirmDelete()}
+        />
       )}
     </div>
   )

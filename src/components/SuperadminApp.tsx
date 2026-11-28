@@ -1586,6 +1586,10 @@ function Editor({
     >
       {type === 'plan' && (
         <>
+          <p className="rounded-xl bg-emerald-50 p-3 text-xs leading-5 text-emerald-900">
+            Plan duration applies to new activations. Existing subscriptions keep their assigned
+            expiry dates; renew them separately.
+          </p>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Plan name">
               <input name="name" className={input} defaultValue={plan?.name} required />

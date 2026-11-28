@@ -234,10 +234,12 @@ export function Modal({
   title,
   close,
   children,
+  closeDisabled = false,
 }: {
   title: string
   close: () => void
   children: React.ReactNode
+  closeDisabled?: boolean
 }) {
   const dialog = useRef<HTMLElement>(null),
     onClose = useRef(close),
@@ -324,6 +326,7 @@ export function Modal({
           <button
             type="button"
             aria-label="Close dialog"
+            disabled={closeDisabled}
             className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#f4f7f5] text-[#6d7d73] transition hover:bg-[#e8eeea]"
             onClick={close}
           >

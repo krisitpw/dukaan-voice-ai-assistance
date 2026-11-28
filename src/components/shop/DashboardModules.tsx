@@ -46,6 +46,7 @@ export function DashboardModule({
   useRecordUpdates(() => setVersion((value) => value + 1))
   useEffect(() => {
     let active = true
+    setError('')
     const range = periodRange('Day')
     Promise.allSettled([
       shopAPI('/app-api/account'),

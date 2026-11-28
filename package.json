@@ -4,6 +4,11 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "test:subscription": "node --conditions=react-server --import tsx --test tests/subscription-repair.test.ts",
+    "test:subscription-ui": "node --import tsx --test tests/subscription-ui.test.tsx",
+    "test:customers": "node --import tsx --test tests/customers-ui.test.tsx",
+    "test:bill-details": "node --import tsx --test tests/bill-details.test.tsx",
+    "test:invoice-pdf": "node --conditions=react-server --import tsx --test tests/invoice-pdf.test.ts",
     "dev": "NODE_OPTIONS=--no-deprecation next dev --port ${PORT:-3000} --hostname 0.0.0.0",
     "build": "NODE_OPTIONS=--no-deprecation next build --webpack",
     "start": "NODE_OPTIONS=--no-deprecation next start --port ${PORT:-3000} --hostname 0.0.0.0",

@@ -13,6 +13,7 @@ import { conversationTurn } from '../src/lib/voice/conversation'
 import { startVoiceSession, stopVoiceSession } from '../src/lib/voice/sessions'
 import { confirmDraft } from '../src/lib/voice/repository'
 import { calculateBillAmounts } from '../src/lib/bill-calculations'
+import { extendSubscriptionDuration } from '../src/lib/subscription-maintenance'
 import { confirmInvoiceDelivery } from '../src/lib/invoice-delivery'
 import type { VoiceUser } from '../src/lib/voice/repository'
 const base = process.env.DUKAAN_TEST_BASE_URL!
@@ -316,6 +317,28 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     })
     assert.equal(bill.total, 100)
     assert.equal(bill.customer, customerId)
+    const invoicePath = `/app-api/invoices/${bill.id}/pdf`
+    const pdfDownload = await httpFetch(base + invoicePath, { headers: { Cookie: first.cookie } })
+    assert.equal(pdfDownload.status, 200)
+    assert.equal(pdfDownload.headers.get('content-type'), 'application/pdf')
+    assert.equal(pdfDownload.headers.get('cache-control'), 'private, no-store')
+    assert.match(
+      pdfDownload.headers.get('content-disposition') || '',
+      /filename="[A-Za-z0-9._-]+\.pdf"/,
+    )
+    assert.equal(
+      Buffer.from(await pdfDownload.arrayBuffer())
+        .subarray(0, 5)
+        .toString(),
+      '%PDF-',
+    )
+    assert.equal((await httpFetch(base + invoicePath)).status, 401)
+    assert.equal(
+      (await httpFetch(base + invoicePath, { headers: { Cookie: second.cookie } })).status,
+      404,
+    )
+    checks += 7
+
     const savedSummary = await command('किसके नाम से बिल बनाया?')
     assert.match(savedSummary.response, /ramesh/i)
     assert.equal(savedSummary.draft, null)
@@ -410,6 +433,15 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       if (String(url).endsWith('/media')) {
         uploads++
         assert(init?.body instanceof FormData)
+        const document = init.body.get('file')
+        assert(document instanceof Blob)
+        assert.equal(document.type, 'application/pdf')
+        assert.equal(
+          Buffer.from(await document.arrayBuffer())
+            .subarray(0, 5)
+            .toString(),
+          '%PDF-',
+        )
         return Response.json({ id: 'synthetic-media-id' })
       }
       if (String(url).endsWith('/messages')) {
@@ -945,6 +977,343 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
     )
     assert.equal(foreignCustomer.response.status, 404)
     checks += 12
+    // Safe customer CRUD/search/delete through the real tenant-scoped endpoints.
+    const customerFixture = {
+      name: 'Safe customer edit fixture',
+      phone: '9876501010',
+      address: 'Original address',
+      notes: 'Keep notes',
+      openingBalance: 0,
+      whatsappOptIn: true,
+    }
+    const createdCustomer = await request('/app-api/data/customers', customerFixture, first.cookie)
+    assert.equal(createdCustomer.response.status, 201, JSON.stringify(createdCustomer.data))
+    const editableId = createdCustomer.data.doc.id
+    assert.equal(createdCustomer.data.doc.phone, '+919876501010')
+    const editedCustomer = await request(
+      `/app-api/data/customers/${editableId}`,
+      {
+        name: 'Safe customer edited',
+        address: 'Edited address',
+        notes: 'Updated notes',
+        shop: 'foreign-shop',
+        active: false,
+      },
+      first.cookie,
+      'PATCH',
+    )
+    assert.equal(editedCustomer.response.status, 200)
+    assert.equal(editedCustomer.data.doc.name, 'Safe customer edited')
+    assert.equal(editedCustomer.data.doc.shop, user.shop)
+    assert.equal(editedCustomer.data.doc.active, undefined)
+    const editedLedger = await request(
+      `/app-api/customers/${editableId}/ledger`,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(editedLedger.data.customer.name, 'Safe customer edited')
+    assert.equal(editedLedger.data.customer.phone, '+919876501010')
+    assert.equal(editedLedger.data.balance, 0)
+    const invalidEdit = await request(
+      `/app-api/data/customers/${editableId}`,
+      { phone: '' },
+      first.cookie,
+      'PATCH',
+    )
+    assert.equal(invalidEdit.response.status, 422)
+    assert.equal(
+      (await request(`/app-api/data/customers/${editableId}`, undefined, first.cookie)).data.doc
+        .phone,
+      '+919876501010',
+    )
+    const nameSearch = await request(
+      '/app-api/data/customers?search=Safe%20customer%20edited',
+      undefined,
+      first.cookie,
+    )
+    assert.equal(nameSearch.data.totalDocs, 1)
+    for (const prefix of ['9876501010', '+91 98765', '९८७६५०']) {
+      const searched = await request(
+        '/app-api/data/customers?search=' + encodeURIComponent(prefix),
+        undefined,
+        first.cookie,
+      )
+      assert(searched.data.docs.some((doc: any) => doc.id === editableId))
+    }
+    const invalidCustomerCreate = await request(
+      '/app-api/data/customers',
+      { name: '', phone: '' },
+      first.cookie,
+    )
+    assert.equal(invalidCustomerCreate.response.status, 422)
+    // Existing business rules permit duplicate phone records; no unique constraint is introduced.
+    const duplicatePhone = await request(
+      '/app-api/data/customers',
+      { name: 'Shared mobile fixture', phone: '9876501010' },
+      first.cookie,
+    )
+    assert.equal(duplicatePhone.response.status, 201)
+    assert.equal(
+      (
+        await request(
+          `/app-api/data/customers/${duplicatePhone.data.doc.id}`,
+          undefined,
+          first.cookie,
+          'DELETE',
+        )
+      ).response.status,
+      200,
+    )
+    const foreignDelete = await request(
+      `/app-api/data/customers/${editableId}`,
+      undefined,
+      second.cookie,
+      'DELETE',
+    )
+    assert.equal(foreignDelete.response.status, 404)
+    const foreignEdit = await request(
+      `/app-api/data/customers/${editableId}`,
+      { name: 'Foreign edit' },
+      second.cookie,
+      'PATCH',
+    )
+    assert.equal(foreignEdit.response.status, 404)
+    assert.equal(
+      (await request(`/app-api/customers/${editableId}/ledger`, undefined, second.cookie)).response
+        .status,
+      404,
+    )
+    const protectedDelete = await request(
+      `/app-api/data/customers/${customerId}`,
+      undefined,
+      first.cookie,
+      'DELETE',
+    )
+    assert.equal(protectedDelete.response.status, 409)
+    assert.equal(protectedDelete.data.error.code, 'CUSTOMER_HAS_HISTORY')
+    const protectedAudit = await store.find({
+      collection: 'audit-logs',
+      where: { and: [{ resourceId: { equals: customerId } }, { action: { equals: 'delete' } }] },
+      overrideAccess: true,
+      depth: 0,
+    })
+    assert.equal(protectedAudit.docs.length, 0)
+
+    assert.equal(
+      (await request(`/app-api/customers/${customerId}/ledger`, undefined, first.cookie)).response
+        .status,
+      200,
+    )
+    assert.equal(
+      (
+        await httpFetch(base + `/app-api/invoices/${saved.recordId}/pdf`, {
+          headers: { Cookie: first.cookie },
+        })
+      ).status,
+      200,
+    )
+    for (const openingBalance of [1, -1]) {
+      const protectedBalance = await store.create({
+        collection: 'customers',
+        data: { name: 'Opening balance fixture', phone: '9876501020', openingBalance },
+        user,
+        overrideAccess: false,
+      })
+      assert.equal(
+        (
+          await request(
+            `/app-api/data/customers/${protectedBalance.id}`,
+            undefined,
+            first.cookie,
+            'DELETE',
+          )
+        ).response.status,
+        409,
+      )
+    }
+    const paymentOnly = await store.create({
+      collection: 'customers',
+      data: { name: 'Payment history only', phone: '9876501030' },
+      user,
+      overrideAccess: false,
+    })
+    await store.create({
+      collection: 'payments',
+      data: {
+        customer: paymentOnly.id,
+        amount: 1,
+        method: 'cash',
+        direction: 'received',
+        paidAt: new Date().toISOString(),
+      },
+      user,
+      overrideAccess: false,
+    })
+    assert.equal(
+      (
+        await request(
+          `/app-api/data/customers/${paymentOnly.id}`,
+          undefined,
+          first.cookie,
+          'DELETE',
+        )
+      ).response.status,
+      409,
+    )
+    const paymentLedger = await request(
+      `/app-api/customers/${paymentOnly.id}/ledger`,
+      undefined,
+      first.cookie,
+    )
+    assert.equal(paymentLedger.data.bills.length, 0)
+    assert.equal(paymentLedger.data.payments.length, 1)
+    assert.equal(paymentLedger.data.balance, -1)
+    const removed = await request(
+      `/app-api/data/customers/${editableId}`,
+      undefined,
+      first.cookie,
+      'DELETE',
+    )
+    assert.equal(removed.response.status, 200)
+    assert.equal(
+      (await request(`/app-api/data/customers/${editableId}`, undefined, first.cookie)).response
+        .status,
+      404,
+    )
+    const audit = await store.find({
+      collection: 'audit-logs',
+      where: { and: [{ resourceId: { equals: editableId } }, { action: { equals: 'delete' } }] },
+      overrideAccess: true,
+      depth: 0,
+    })
+    assert.equal(audit.docs.length, 1)
+    const paging = []
+    for (let i = 0; i < 2; i++)
+      paging.push(
+        await store.create({
+          collection: 'customers',
+          data: { name: 'Paging fixture ' + i, phone: '9876501040' },
+          user,
+          overrideAccess: false,
+        }),
+      )
+    const lastCustomerPage = await request(
+      '/app-api/data/customers?search=Paging%20fixture&limit=1&page=2',
+      undefined,
+      first.cookie,
+    )
+    assert.equal(lastCustomerPage.data.docs.length, 1)
+    assert.equal(lastCustomerPage.data.totalPages, 2)
+    await request(
+      `/app-api/data/customers/${lastCustomerPage.data.docs[0].id}`,
+      undefined,
+      first.cookie,
+      'DELETE',
+    )
+    const afterCustomerDelete = await request(
+      '/app-api/data/customers?search=Paging%20fixture&limit=1&page=2',
+      undefined,
+      first.cookie,
+    )
+    assert.equal(afterCustomerDelete.data.docs.length, 0)
+    assert.equal(afterCustomerDelete.data.totalPages, 1)
+    assert.equal(
+      (
+        await request(
+          '/app-api/data/customers?search=Paging%20fixture&limit=1&page=1',
+          undefined,
+          first.cookie,
+        )
+      ).data.docs.length,
+      1,
+    )
+    assert.equal(
+      (
+        await request(
+          '/app-api/data/customers?search=zzzz-no-customer-match',
+          undefined,
+          first.cookie,
+        )
+      ).data.totalDocs,
+      0,
+    )
+    assert.equal(
+      (await httpFetch(base + `/app-api/data/customers/${paging[0].id}`, { method: 'DELETE' }))
+        .status,
+      401,
+    )
+    checks += 42
+    // Expired assigned dates remain blocked until an explicit administrator correction.
+    const renewalFixture = await register(3)
+    const renewalShop = (
+      await store.findByID({
+        collection: 'users',
+        id: renewalFixture.user.id,
+        overrideAccess: true,
+        depth: 0,
+      })
+    ).shop as string
+    const existingAssignment = (
+      await store.find({
+        collection: 'subscriptions',
+        where: { shop: { equals: renewalShop } },
+        overrideAccess: true,
+        depth: 0,
+      })
+    ).docs[0]
+    const oldStart = new Date(Date.now() - 36 * 3600000).toISOString(),
+      oldEnd = new Date(Date.parse(oldStart) + 86400000).toISOString()
+    await store.update({
+      collection: 'subscriptions',
+      id: existingAssignment.id,
+      data: { startsAt: oldStart, endsAt: oldEnd },
+      overrideAccess: true,
+    })
+    await store.create({
+      collection: 'usage-events',
+      data: { shop: renewalShop, capability: 'llm', provider: 'fixture', units: 10, success: true },
+      overrideAccess: true,
+    })
+    const expiredAccount = await request('/app-api/account', undefined, renewalFixture.cookie)
+    assert.equal(expiredAccount.data.plan, null)
+    assert.equal(expiredAccount.data.subscriptionOverview.state, 'expired')
+    assert.equal(expiredAccount.data.subscriptionOverview.endsAt, oldEnd)
+    assert.equal(expiredAccount.data.usage.aiRequests, 10)
+    assert.equal(
+      (await request('/app-api/reports/summary', undefined, renewalFixture.cookie)).response.status,
+      402,
+    )
+    const maintenanceActor = { id: actor, collection: 'superadmins', active: true }
+    const repairRequest = {
+      subscriptionId: existingAssignment.id,
+      expectedEndsAt: oldEnd,
+      expectedDurationDays: 2,
+      reason: 'Disposable duration repair preserving assigned usage window',
+    }
+    const corrected = await extendSubscriptionDuration(maintenanceActor, repairRequest, store)
+    assert.equal(corrected.changed, true)
+    assert.equal(corrected.subscription.startsAt, oldStart)
+    assert.equal(Date.parse(corrected.subscription.endsAt) - Date.parse(oldStart), 2 * 86400000)
+    const activeAccount = await request('/app-api/account', undefined, renewalFixture.cookie)
+    assert.equal(activeAccount.data.subscriptionOverview.state, 'active')
+    assert.equal(activeAccount.data.usage.aiRequests, 10)
+    assert.equal(activeAccount.data.plan.id, plan.id)
+    assert.equal(
+      (await request('/app-api/reports/summary', undefined, renewalFixture.cookie)).response.status,
+      200,
+    )
+    assert.equal(
+      (await extendSubscriptionDuration(maintenanceActor, repairRequest, store)).changed,
+      false,
+    )
+    const correctionAudit = await store.find({
+      collection: 'platform-audit-logs',
+      where: { resourceId: { equals: existingAssignment.id } },
+      overrideAccess: true,
+      depth: 0,
+    })
+    assert.equal(correctionAudit.totalDocs, 1)
+    checks += 14
     const values = {
       httpChecks: checks,
       reportHttpMs: Number(reportMs.toFixed(2)),
