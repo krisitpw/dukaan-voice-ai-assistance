@@ -11,6 +11,9 @@ import { correlatePerformance, timed } from '../performance'
 import type { requireAppUser } from '../app-auth'
 import type { VoiceSettings } from './catalog'
 import type { VoiceNavigation } from './navigation'
+import { ordinaryBillCommand, ordinaryBillComplete } from './ordinary-bill'
+import type { ShopCommand } from './commands'
+const ordinaryBillAuthorization = Symbol('ordinary-bill-authorization')
 export type VoiceUser = Awaited<ReturnType<typeof requireAppUser>>
 export const shopOf = (user: VoiceUser) =>
   String(typeof user.shop === 'object' ? user.shop!.id : user.shop)
@@ -29,7 +32,13 @@ export type Conversation = {
   mode?: 'shop' | 'test'
   draft?: Draft
   revision: number
-  lastSaved?: { resource: string; recordId: string; message: string; revision?: number }
+  lastSaved?: {
+    resource: string
+    recordId: string
+    message: string
+    revision?: number
+    automatic?: boolean
+  }
   turnVersion?: number
   llmUsageId?: string
   usageId?: string
@@ -60,6 +69,7 @@ export type VoiceSession = {
     appId?: string
     language?: 'hi' | 'hinglish' | 'en'
     localToolFallback?: boolean
+    autoSaveOrdinaryBills?: boolean
     toolActivity?: { toolCallId: string; startedAt: number }
     hasDraft?: boolean
   }
@@ -307,6 +317,7 @@ export async function confirmDraft(
   confirmation: string,
   edits?: unknown,
   base?: MySQLStore,
+  authorization?: typeof ordinaryBillAuthorization,
 ) {
   correlatePerformance({ sessionId, draftRevision: revision, action: 'confirm' })
   return withConversation(
@@ -316,8 +327,11 @@ export async function confirmDraft(
       if (row.mode !== 'shop')
         throw new ApiError(403, 'TEST_MODE', 'Voice tests cannot modify shop records.')
       const cx = store.getTransactionConnection()
+      const automatic = authorization === ordinaryBillAuthorization
+      if (automatic && !ordinaryBillComplete(context.draft))
+        throw new ApiError(409, 'AUTO_SAVE_INELIGIBLE', 'This bill still requires review.')
       const { isExplicitConfirmation } = await import('./catalog')
-      if (!isExplicitConfirmation(confirmation))
+      if (!automatic && !isExplicitConfirmation(confirmation))
         throw new ApiError(
           422,
           'CONFIRMATION_REQUIRED',
@@ -348,7 +362,11 @@ export async function confirmDraft(
         }
       }
       const draft = context.draft
-      if (row.config.toolActivity && Date.now() - Number(row.config.toolActivity.startedAt) < 25000)
+      if (
+        !automatic &&
+        row.config.toolActivity &&
+        Date.now() - Number(row.config.toolActivity.startedAt) < 25000
+      )
         throw new ApiError(
           409,
           'TOOL_EXECUTING',
@@ -437,7 +455,7 @@ export async function confirmDraft(
         data: {
           shop: row.shop,
           actor: user.id,
-          action: 'voice.confirm',
+          action: automatic ? 'voice.auto-save' : 'voice.confirm',
           resource: draft.resource,
           resourceId: doc.id,
           metadata: {
@@ -457,6 +475,7 @@ export async function confirmDraft(
         customers: 'ग्राहक की जानकारी सेव हो गई है।',
       }
       context.lastSaved = {
+        ...(automatic ? { automatic: true } : {}),
         revision: draft.revision,
         resource: draft.resource,
         recordId: doc.id,
@@ -513,4 +532,54 @@ export async function confirmDraft(
     base,
     true,
   )
+}
+
+/** Called only while processing the just-validated command inside the session/shop lock. */
+export async function saveOrdinaryBill(
+  user: VoiceUser,
+  store: MySQLStore,
+  row: VoiceSession,
+  context: Conversation,
+  command: ShopCommand,
+  previous?: Draft,
+) {
+  if (
+    row.mode !== 'shop' ||
+    row.config.autoSaveOrdinaryBills !== true ||
+    context.suspendedBill ||
+    context.pendingEdit ||
+    !ordinaryBillCommand(command, previous, context.draft)
+  )
+    return null
+  await saveConversation(store, row, context)
+  let saved
+  try {
+    saved = await store.transaction((tx) =>
+      confirmDraft(
+        user,
+        row.id,
+        context.draft!.revision,
+        '',
+        undefined,
+        tx,
+        ordinaryBillAuthorization,
+      ),
+    )
+  } catch (error) {
+    const message =
+      error instanceof ApiError
+        ? error.message
+        : 'The bill was not saved. Review the preserved draft and retry.'
+    context.draft!.summary = message
+    context.draft!.missing = [message]
+    await saveConversation(store, row, context)
+    return { saved: false as const, message, ...conversationView(context) }
+  }
+  const latest = readConversation(await loadSession(user, row.id, store, true))
+  context.draft = undefined
+  Object.assign(context, latest)
+  return {
+    ...saved,
+    message: `बिल ${saved.invoiceNumber || ''} सेव हो गया। कुल ₹${Number(saved.total || 0).toLocaleString('en-IN')}।`,
+  }
 }

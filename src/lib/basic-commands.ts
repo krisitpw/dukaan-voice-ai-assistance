@@ -161,6 +161,24 @@ export function basicCommand(text: string): VoiceIntent | null {
     )
   )
     return null
+  // A complete named-customer addition is an ordinary billing instruction,
+  // even when the speaker omits the literal word "bill".
+  const named = command.match(/^(.+?)\s+(?:ke liye|के लिए)\s+(.+)$/i)
+  const english = command.match(/^add\s+(.+?)\s+for\s+(.+)$/i)
+  if ((named && /(?:\badd\b|जोड़ो|जोड़ दो|बिल|\bbill\b)/i.test(named[2])) || english) {
+    const owner = named?.[1] || english![2]
+    const body = (named?.[2] || english![1])
+      .replace(/\s+(?:add\s+(?:karo|kar do)|जोड़ो|जोड़ दो)\s*,?\s*/i, ' ')
+      .replace(/\s+at\s+(?=\d|₹|rs\b)/i, ' ')
+      .replace(/\s+(?:(?:ka|का)\s+)?(?:bill|बिल)\s+(?:banao|bana do|बनाओ|बना दो)$/i, '')
+    const item = itemFrom(numeric(body))
+    if (item && owner.trim())
+      return parseVoiceIntent({
+        intent: 'create_bill',
+        customer: { name: owner.trim() },
+        items: [item],
+      })
+  }
   if (
     /^(?:(?:hello|hi|hey|namaste|namaskar|नमस्ते|नमस्कार|हेलो)(?:\s+(?:dukaan|dukan|ai|जी|ji))?|help(?: me)?|मदद|kya kar sakte ho|क्या कर सकते हो|thank you|thanks|शुक्रिया|धन्यवाद)$/i.test(
       command,

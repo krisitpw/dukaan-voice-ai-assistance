@@ -1,8 +1,35 @@
 import { voiceControlState } from '../src/components/voice/voice-controls'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createConversationGate, conversationStatus } from '../src/lib/voice/client-state'
+import {
+  createConversationGate,
+  conversationStatus,
+  billingWorkflowState,
+} from '../src/lib/voice/client-state'
 import { customerPhone } from '../src/lib/customer-phone'
+test('billing states follow actual operation signals and keep consequential drafts ready for review', () => {
+  const base = {
+    failed: false,
+    saving: false,
+    validating: false,
+    processing: false,
+    draft: null,
+    saved: false,
+    listening: false,
+  }
+  assert.equal(billingWorkflowState(base), 'IDLE')
+  for (const [change, state] of [
+    [{ listening: true }, 'LISTENING'],
+    [{ processing: true }, 'PROCESSING'],
+    [{ validating: true }, 'VALIDATING'],
+    [{ saving: true }, 'SAVING'],
+    [{ draft: { missing: [] } }, 'READY_TO_SAVE'],
+    [{ draft: { missing: ['Price required'] } }, 'NEEDS_CLARIFICATION'],
+    [{ saved: true }, 'COMPLETED'],
+    [{ failed: true }, 'ERROR'],
+  ] as const)
+    assert.equal(billingWorkflowState({ ...base, ...change }), state)
+})
 
 test('a late poll cannot restore a saved or cancelled draft; reconnect starts a fresh gate', () => {
   const accept = createConversationGate()

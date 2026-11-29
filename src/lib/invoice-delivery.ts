@@ -1,6 +1,7 @@
 import 'server-only'
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { customerPhone } from './customer-phone'
 import { ApiError } from './api-error'
 import { getStore, type MySQLStore } from './mysql/store'
 import { getPool } from './mysql/database'
@@ -51,7 +52,7 @@ export function validateInvoiceRecipient(bill: any, customer: any) {
       'OPT_IN_REQUIRED',
       'The linked customer must opt in to WhatsApp before sending.',
     )
-  const phone = String(customer.phone || '').replace(/[\s()-]/g, '')
+  const phone = customerPhone(String(customer.phone || ''))
   if (!/^\+[1-9]\d{7,14}$/.test(phone))
     throw new ApiError(
       422,
@@ -176,6 +177,7 @@ export async function sendInvoiceDocument(
   filename: string,
   caption: string,
   transport: typeof fetch = fetch,
+  onMessageAttempt: () => void = () => {},
 ) {
   const { token, phoneId } = await whatsappConfiguration()
   const media = new FormData()
@@ -201,6 +203,7 @@ export async function sendInvoiceDocument(
   const uploaded = await upload.json()
   if (typeof uploaded.id !== 'string' || !uploaded.id)
     throw new ApiError(502, 'MEDIA_REJECTED', 'Meta returned no document identifier.')
+  onMessageAttempt()
   const response = await transport(
     `https://graph.facebook.com/${graphVersion()}/${encodeURIComponent(phoneId)}/messages`,
     {
@@ -282,6 +285,7 @@ export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
     }
   const { row, value } = claimed
   let acceptedMessageId: string | undefined
+  let messageAttempted = false
   try {
     const shop = await store.findByID({
       collection: 'shops',
@@ -297,6 +301,10 @@ export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
         pdf,
         `${value.bill.invoiceNumber}.pdf`,
         `Invoice ${value.bill.invoiceNumber}: ${money(Number(value.bill.total))}.`,
+        undefined,
+        () => {
+          messageAttempted = true
+        },
       )
       acceptedMessageId = result.id
       return result
@@ -337,7 +345,8 @@ export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
     }
   } catch (error) {
     const definite =
-      error instanceof ApiError && ['MEDIA_REJECTED', 'WHATSAPP_REJECTED'].includes(error.code)
+      !messageAttempted ||
+      (error instanceof ApiError && ['MEDIA_REJECTED', 'WHATSAPP_REJECTED'].includes(error.code))
     await getPool().execute(
       'UPDATE dukaan_invoice_deliveries SET status=?,errorCode=?,providerMessageId=COALESCE(?,providerMessageId),updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND shop=?',
       [
@@ -354,7 +363,9 @@ export async function confirmInvoiceDelivery(user: VoiceUser, input: unknown) {
       502,
       definite ? 'DELIVERY_FAILED' : 'SEND_UNCERTAIN',
       definite
-        ? 'Meta rejected this invoice delivery. Review the configuration before creating a new request.'
+        ? error instanceof ApiError
+          ? error.message
+          : 'The invoice could not be prepared or uploaded. No message submission was attempted. Review and retry with a fresh request.'
         : 'Delivery outcome is uncertain. This request will not resend automatically; check Meta and delivery status first.',
       error instanceof ApiError ? error.details : undefined,
     )

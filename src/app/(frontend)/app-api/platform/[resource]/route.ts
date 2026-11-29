@@ -13,6 +13,21 @@ import {
 import { modelIssue } from '@/lib/provider-catalog'
 import { relationId } from '@/lib/tenant-integrity'
 import { deleteIntegration } from '@/lib/delete-integration'
+import {
+  platformOverview,
+  platformShops,
+  platformSubscriptions,
+  platformShopDetail,
+  platformUsage,
+  platformAuditRows,
+  platformWhatsApp,
+} from '@/lib/platform-data'
+import {
+  provisionPlatformShop,
+  updatePlatformShop,
+  manageSubscription,
+  resetPlatformShopAccess,
+} from '@/lib/platform-operations'
 
 const collections = {
   shops: 'shops',
@@ -53,6 +68,25 @@ export async function GET(request: Request, context: Context) {
     const user = await requireSuperadmin()
     const { resource } = await context.params
     const payload = await getStore()
+    const consoleReads = {
+      'console-overview': platformOverview,
+      'console-shops': platformShops,
+      'console-subscriptions': platformSubscriptions,
+      'shop-detail': platformShopDetail,
+      'console-usage': platformUsage,
+      'console-audit': platformAuditRows,
+      'whatsapp-activity': platformWhatsApp,
+    } as const
+    if (Object.hasOwn(consoleReads, resource)) {
+      const result = await consoleReads[resource as keyof typeof consoleReads](
+        user,
+        new URL(request.url),
+      )
+      return Response.json(
+        { ok: true, ...result },
+        { headers: { 'Cache-Control': 'private, no-store' } },
+      )
+    }
     if (resource === 'overview') {
       const [shops, users, subscriptions, usage, latest] = await Promise.all([
         payload.count({ collection: 'shops', overrideAccess: false, user }),
@@ -129,8 +163,21 @@ export async function GET(request: Request, context: Context) {
     if (search) filters.push({ name: { contains: search } })
     if (status && ['active', 'suspended'].includes(status))
       filters.push({ status: { equals: status } })
+    const extra: Where[] = []
+    if (resource === 'plans' && search) extra.push({ name: { contains: search } })
+    if (resource === 'integrations') {
+      const provider = url.searchParams.get('provider')?.slice(0, 80)
+      const capability = url.searchParams.get('capability')?.slice(0, 20)
+      if (provider) extra.push({ provider: { equals: provider } })
+      if (capability) extra.push({ capability: { equals: capability } })
+      if (search) extra.push({ provider: { contains: search } })
+    }
     const where: Where | undefined =
-      resource === 'shops' && filters.length ? { and: filters } : undefined
+      resource === 'shops' && filters.length
+        ? { and: filters }
+        : extra.length
+          ? { and: extra }
+          : undefined
     const result = await payload.find({
       collection,
       limit: 50,
@@ -169,6 +216,19 @@ export async function POST(request: Request, context: Context) {
     enforceRateLimit(`platform-write:${user.id}`, 40)
     const { resource } = await context.params
     const body = await readJson(request)
+    const operations = {
+      'provision-shop': provisionPlatformShop,
+      'shop-profile': updatePlatformShop,
+      'subscription-action': manageSubscription,
+      'shop-access': resetPlatformShopAccess,
+    } as const
+    if (Object.hasOwn(operations, resource)) {
+      const result = await operations[resource as keyof typeof operations](user, body)
+      return Response.json(
+        { ok: true, ...(resource === 'shop-access' ? { access: result } : { doc: result }) },
+        { headers: { 'Cache-Control': 'private, no-store' } },
+      )
+    }
     const id = z.string().min(1).optional().parse(body.id)
     const { id: _, ...input } = body
     const payload = await getStore()
@@ -178,8 +238,14 @@ export async function POST(request: Request, context: Context) {
         .object({ status: z.enum(['active', 'suspended']) })
         .strict()
         .parse(input)
-      await platformAudit(user, `shop.${data.status}`, id)
-      await payload.update({ collection: 'shops', id, data, overrideAccess: true })
+      await payload.transaction(async (tx) => {
+        await tx.update({ collection: 'shops', id, data, overrideAccess: true })
+        await tx.create({
+          collection: 'platform-audit-logs',
+          overrideAccess: true,
+          data: { actor: user.id, action: `shop.${data.status}`, shop: id },
+        })
+      })
     } else if (resource === 'subscriptions') {
       const data = z
         .object({
@@ -206,18 +272,32 @@ export async function POST(request: Request, context: Context) {
           'PAYMENT_REQUIRED',
           'Manual activation requires a paid or waived payment status.',
         )
-      await platformAudit(user, 'subscription.activate', data.shop, { plan: data.plan })
-      await payload.create({
-        collection: 'subscriptions',
-        data: {
-          ...data,
-          startsAt: now.toISOString(),
-          endsAt: new Date(now.getTime() + plan.durationDays * 86400000).toISOString(),
-          status: plan.billingCycle === 'trial' ? 'trial' : 'active',
-          activatedBy: user.id,
-        },
-        user,
-        overrideAccess: false,
+      await payload.transaction(async (tx) => {
+        await tx
+          .getTransactionConnection()
+          .query('SELECT id FROM dukaan_shops WHERE id=? FOR UPDATE', [data.shop])
+        const doc = await tx.create({
+          collection: 'subscriptions',
+          data: {
+            ...data,
+            startsAt: now.toISOString(),
+            endsAt: new Date(now.getTime() + plan.durationDays * 86400000).toISOString(),
+            status: plan.billingCycle === 'trial' ? 'trial' : 'active',
+            activatedBy: user.id,
+          },
+          user,
+          overrideAccess: false,
+        })
+        await tx.create({
+          collection: 'platform-audit-logs',
+          overrideAccess: true,
+          data: {
+            actor: user.id,
+            action: 'subscription.activate',
+            shop: data.shop,
+            metadata: { id: doc.id, plan: data.plan },
+          },
+        })
       })
     } else if (resource === 'integrations') {
       const { credentials: submittedCredentials, ...metadata } = input
@@ -288,12 +368,20 @@ export async function POST(request: Request, context: Context) {
       return Response.json({ ok: true, doc: saved }, { headers: { 'Cache-Control': 'no-store' } })
     } else if (resource === 'plans') {
       const data = planInput.parse(input)
-      await platformAudit(user, `plans.${id ? 'update' : 'create'}`, undefined, {
-        id,
-        fields: Object.keys(data),
+      await payload.transaction(async (tx) => {
+        const doc = id
+          ? await tx.update({ collection: 'plans', id, data, user, overrideAccess: false })
+          : await tx.create({ collection: 'plans', data, user, overrideAccess: false })
+        await tx.create({
+          collection: 'platform-audit-logs',
+          overrideAccess: true,
+          data: {
+            actor: user.id,
+            action: `plans.${id ? 'update' : 'create'}`,
+            metadata: { id: doc.id, fields: Object.keys(data) },
+          },
+        })
       })
-      if (id) await payload.update({ collection: 'plans', id, data, user, overrideAccess: false })
-      else await payload.create({ collection: 'plans', data, user, overrideAccess: false })
     } else if (resource === 'settings') {
       const data = z
         .object({
@@ -310,22 +398,32 @@ export async function POST(request: Request, context: Context) {
         user,
         overrideAccess: false,
       })
-      await platformAudit(user, 'settings.update')
-      if (existing.docs[0])
-        await payload.update({
-          collection: 'platform-settings',
-          id: existing.docs[0].id,
-          data,
-          user,
-          overrideAccess: false,
+      await payload.transaction(async (tx) => {
+        if (existing.docs[0])
+          await tx.update({
+            collection: 'platform-settings',
+            id: existing.docs[0].id,
+            data,
+            user,
+            overrideAccess: false,
+          })
+        else
+          await tx.create({
+            collection: 'platform-settings',
+            data: { key: 'platform', ...data },
+            user,
+            overrideAccess: false,
+          })
+        await tx.create({
+          collection: 'platform-audit-logs',
+          overrideAccess: true,
+          data: {
+            actor: user.id,
+            action: 'settings.update',
+            metadata: { fields: Object.keys(data) },
+          },
         })
-      else
-        await payload.create({
-          collection: 'platform-settings',
-          data: { key: 'platform', ...data },
-          user,
-          overrideAccess: false,
-        })
+      })
     } else if (resource === 'business-access') {
       if (!user.canReadBusinessRecords)
         throw new ApiError(403, 'FORBIDDEN', 'Your account is not granted business record access.')

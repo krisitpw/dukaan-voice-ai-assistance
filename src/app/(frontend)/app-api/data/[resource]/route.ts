@@ -3,10 +3,8 @@ import { ApiError, errorResponse, readJson, requireAppUser } from '@/lib/app-aut
 import { shopOf } from '@/lib/voice/repository'
 import { writeAudit } from '@/lib/audit'
 import { enforceRateLimit } from '@/lib/rate-limit'
-import { resolveBillCustomer } from '@/lib/bill-customer'
-import { billDraftSchema } from '@/lib/bill-customer-fields'
-import { schemas } from '@/lib/mysql/schema'
 import { customerPhonePrefixes } from '@/lib/customer-phone'
+import { saveBillRequest } from '@/lib/bill-request'
 
 const resources = {
   products: [
@@ -139,20 +137,18 @@ export async function POST(request: Request, context: RouteContext<'/app-api/dat
     const data = allowedData(resource, body)
     if (!Object.keys(data).length)
       throw new ApiError(422, 'VALIDATION_ERROR', 'No supported fields were provided.')
+    if (resource === 'bills') {
+      const result = await saveBillRequest(user, data, body.requestId, request)
+      return Response.json(
+        { ok: true, ...result },
+        { status: 201, headers: { 'Cache-Control': 'private, no-store' } },
+      )
+    }
     const payload = await getStore()
     const doc = await payload.withShopLock(shopOf(user), async (tx) => {
       const saved = await tx.create({
         collection: resource,
-        data:
-          resource === 'bills'
-            ? await resolveBillCustomer(
-                tx,
-                user,
-                billDraftSchema
-                  .extend({ invoiceNumber: schemas.bills.shape.invoiceNumber.optional() })
-                  .parse(data),
-              )
-            : data,
+        data,
         user,
         overrideAccess: false,
       } as never)

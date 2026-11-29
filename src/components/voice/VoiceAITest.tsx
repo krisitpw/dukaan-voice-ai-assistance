@@ -35,7 +35,11 @@ import type { Draft } from '@/lib/voice/repository'
 import { conversationPanels } from '@/lib/voice/transcripts'
 import { incompleteDraftMessage } from '@/lib/voice/draft-feedback'
 import { createVoiceCommandQueue } from '@/lib/voice/command-queue'
-import { createConversationGate, conversationStatus } from '@/lib/voice/client-state'
+import {
+  createConversationGate,
+  conversationStatus,
+  billingWorkflowState,
+} from '@/lib/voice/client-state'
 import { createVoiceSaveIntent } from '@/lib/voice/draft-autosave'
 import { voiceScreens, type VoiceScreen, type VoiceNavigation } from '@/lib/voice/navigation'
 type Session = Partial<RTCSession> & {
@@ -158,6 +162,7 @@ export default function VoiceAITest({
     typedDraftPending = useRef(false),
     draftFlush = useRef<(() => Promise<unknown>) | null>(null),
     pendingConfirmation = useRef<{ sessionId: string; revision: number } | null>(null),
+    lastAutomaticSave = useRef(''),
     lastDeliveryRequest = useRef('')
   const [processing, setProcessing] = useState(false),
     [savingDraft, setSavingDraft] = useState(false),
@@ -299,6 +304,7 @@ export default function VoiceAITest({
       recordId: string
       message: string
       revision?: number
+      automatic?: boolean
     } | null
     deliveryBillId?: string
     navigation?: VoiceNavigation | 'bills' | null
@@ -322,6 +328,22 @@ export default function VoiceAITest({
       )
     if (confirmed) void confirm('हाँ', undefined, confirmed)
     const saved = result.lastConfirmed
+    const savedKey = saved
+      ? `${active.current?.sessionId || lastSessionId.current}:${saved.recordId}:${saved.revision}`
+      : ''
+    if (saved?.automatic && !confirming.current && savedKey !== lastAutomaticSave.current) {
+      lastAutomaticSave.current = savedKey
+      setSaveStatus('')
+      setNotice(saved.message)
+      onRecordsChanged?.()
+      if (saved.resource === 'bills') onBill?.(saved.recordId)
+      if (
+        active.current?.engine === 'agora' &&
+        active.current.localToolFallback &&
+        !mutedRef.current
+      )
+        void speakAgoraReceipt(active.current.sessionId, saved.message).catch(() => {})
+    }
     if (
       saved &&
       !confirming.current &&
@@ -660,6 +682,7 @@ export default function VoiceAITest({
       return
     }
     stateGate.current = createConversationGate()
+    lastAutomaticSave.current = ''
     voiceSaveIntent.current.clear()
     typedDraftPending.current = false
     lastDeliveryRequest.current = ''
@@ -704,6 +727,7 @@ export default function VoiceAITest({
             engine: embedded ? 'agora' : selected,
           })
         : await shopAPI('/app-api/voice/session/start', {
+            autoSaveOrdinaryBills: !comparison && mode === 'shop',
             engine: selected,
             requestId: crypto.randomUUID(),
             mode: comparison ? 'test' : mode,
@@ -1311,6 +1335,7 @@ export default function VoiceAITest({
       }
       const url = URL.createObjectURL(await response.blob())
       urls.current.push(url)
+      while (urls.current.length > 4) URL.revokeObjectURL(urls.current.shift()!)
       setSamples((old) => [
         ...old.slice(-3),
         {
@@ -1447,11 +1472,20 @@ export default function VoiceAITest({
   useEffect(() => () => onControlsChange?.(null), [onControlsChange])
   const displayedReply =
     assistantReply || panelContent.response || latestAgentTranscript || latestAssistantMessage
+  const billState = billingWorkflowState({
+    failed: Boolean(error),
+    saving: confirming.current,
+    validating: toolExecuting,
+    processing,
+    draft,
+    saved: Boolean(lastAutomaticSave.current),
+    listening: liveReady && !muted,
+  })
   if (embedded && !visible) return null
   if (embedded) {
     const displayedDraft = draft
     return (
-      <main className="voice-reference-screen">
+      <main className="voice-reference-screen" data-billing-state={billState}>
         <h1 className="sr-only">Live AI Voice</h1>
         <div className="voice-reference-grid">
           <section className="voice-assistant-column" aria-label="Dukaan AI voice assistant">
@@ -1651,7 +1685,7 @@ export default function VoiceAITest({
     )
   }
   return (
-    <div className={embedded ? 'voice-live-embedded' : 'app-shell'}>
+    <div className={embedded ? 'voice-live-embedded' : 'app-shell'} data-billing-state={billState}>
       <div className={embedded ? 'voice-live-inner' : 'app'}>
         {!embedded && (
           <header className="topbar">

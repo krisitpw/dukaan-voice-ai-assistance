@@ -67,13 +67,26 @@ export default function VoiceModule({
     alive = useRef(true),
     abort = useRef<AbortController | null>(null),
     playing = useRef<HTMLAudioElement | null>(null)
+  const playbackURL = useRef<string | null>(null)
+  function releasePlayback() {
+    playing.current?.pause()
+    if (playing.current) {
+      playing.current.onended = null
+      playing.current.onerror = null
+      playing.current.removeAttribute('src')
+      playing.current.load()
+    }
+    playing.current = null
+    if (playbackURL.current) URL.revokeObjectURL(playbackURL.current)
+    playbackURL.current = null
+  }
   useEffect(() => {
     alive.current = true
     return () => {
       alive.current = false
       stop.current?.()
       abort.current?.abort()
-      playing.current?.pause()
+      releasePlayback()
       window.speechSynthesis?.cancel()
     }
   }, [])
@@ -112,6 +125,7 @@ export default function VoiceModule({
   async function speak(message: string) {
     if (localStorage.getItem('dukaan-spoken-replies') === 'false') return
     setNotice('')
+    releasePlayback()
     try {
       if (services?.tts?.ready) {
         const response = await timed('/app-api/ai/speak', {
@@ -127,12 +141,16 @@ export default function VoiceModule({
             openai: 'OpenAI',
             google: 'Google Text-to-Speech',
           }
-          setNotice(`Murf was unavailable, so this reply used the configured ${labels[provider] || 'fallback'} voice.`)
+          setNotice(
+            `Murf was unavailable, so this reply used the configured ${labels[provider] || 'fallback'} voice.`,
+          )
         }
         const url = URL.createObjectURL(await response.blob()),
           audio = new Audio(url)
         playing.current = audio
-        audio.onended = () => URL.revokeObjectURL(url)
+        playbackURL.current = url
+        audio.onended = releasePlayback
+        audio.onerror = releasePlayback
         await audio.play()
       } else if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel()
@@ -141,6 +159,7 @@ export default function VoiceModule({
         window.speechSynthesis.speak(utterance)
       }
     } catch {
+      releasePlayback()
       if (alive.current)
         setError(
           'The text response is ready, but spoken playback failed. Check your sound or retry Play response.',
@@ -160,7 +179,7 @@ export default function VoiceModule({
       )
       return
     }
-    playing.current?.pause()
+    releasePlayback()
     window.speechSynthesis?.cancel()
     setStocks([])
     setState('processing')
@@ -505,7 +524,11 @@ export default function VoiceModule({
             />
           )}
           <ErrorBox error={error} />
-          {notice && <p role="status" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">{notice}</p>}
+          {notice && (
+            <p role="status" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">
+              {notice}
+            </p>
+          )}
           {!transcript && state === 'idle' && (
             <div className="try-card !mt-0 !max-w-none">
               <small>TRY SAYING</small>

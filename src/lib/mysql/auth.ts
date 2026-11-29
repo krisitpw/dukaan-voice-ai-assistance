@@ -1,6 +1,18 @@
 import 'server-only'
 import { betterAuth } from 'better-auth'
 import { getPool } from './database'
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+const passwordSetupDelivery = new AsyncLocalStorage<
+  (data: { token: string; email: string }) => Promise<boolean>
+>()
+/** Request-local delivery override for an authenticated platform provisioning operation. */
+export function withPasswordSetupDelivery<T>(
+  deliver: (data: { token: string; email: string }) => Promise<boolean>,
+  run: () => Promise<T>,
+) {
+  return passwordSetupDelivery.run(deliver, run)
+}
 
 export type Realm = 'shop' | 'platform'
 type AppAuth = ReturnType<typeof createAuth>
@@ -35,6 +47,11 @@ function createAuth(realm: Realm) {
       maxPasswordLength: 128,
       revokeSessionsOnPasswordReset: true,
       sendResetPassword: async ({ user, token }) => {
+        if (
+          realm === 'shop' &&
+          (await passwordSetupDelivery.getStore()?.({ token, email: user.email }))
+        )
+          return
         if (!process.env.RESEND_API_KEY || !process.env.AUTH_EMAIL_FROM)
           throw new Error('Transactional email is not configured.')
         const url = new URL('/', siteURL)

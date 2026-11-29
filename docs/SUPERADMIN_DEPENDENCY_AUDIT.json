@@ -1,0 +1,222 @@
+{
+  "checked": "2026-11-29",
+  "command": "pnpm audit --prod --json",
+  "scope": "Existing production dependency graph; no dependency versions changed by this redesign.",
+  "vulnerabilities": {
+    "info": 0,
+    "low": 8,
+    "moderate": 17,
+    "high": 1,
+    "critical": 0
+  },
+  "advisories": [
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify contains a Cross-site Scripting vulnerability",
+      "severity": "moderate",
+      "patchedVersions": ">=3.3.2",
+      "url": "https://github.com/advisories/GHSA-v2wj-7wpq-c8vv"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: FORBID_TAGS bypassed by function-based ADD_TAGS predicate (asymmetry with FORBID_ATTR fix)",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.0",
+      "url": "https://github.com/advisories/GHSA-h7mw-gpvr-xq4m"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify has a SAFE_FOR_TEMPLATES bypass in RETURN_DOM mode",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.0",
+      "url": "https://github.com/advisories/GHSA-crv5-9vww-q3g8"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: Prototype Pollution to XSS Bypass via CUSTOM_ELEMENT_HANDLING Fallback",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.0",
+      "url": "https://github.com/advisories/GHSA-v9jr-rg53-9pgp"
+    },
+    {
+      "module": "uuid",
+      "versions": ["10.0.0"],
+      "title": "uuid: Missing buffer bounds check in v3/v5/v6 when buf is provided",
+      "severity": "moderate",
+      "patchedVersions": ">=11.1.1",
+      "url": "https://github.com/advisories/GHSA-w5hq-g745-h8pq"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: Cross-realm IN_PLACE sanitization leaves executable markup intact via realm-bound `instanceof` checks",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.6",
+      "url": "https://github.com/advisories/GHSA-hpcv-96wg-7vj8"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: IN_PLACE mode preserves attributes of a clobbered root element, allowing XSS via attacker-controlled root DOM",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.6",
+      "url": "https://github.com/advisories/GHSA-r47g-fvhr-h676"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify IN_PLACE Sanitization Bypass via Attached Shadow Root Inside <template>.content",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.7",
+      "url": "https://github.com/advisories/GHSA-rp9w-3fw7-7cwq"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: Permanent `ALLOWED_ATTR` pollution via `setConfig()` bypassing the hook clone-guard (incomplete fix of the 3.4.7 hook-pollution patch)",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.11",
+      "url": "https://github.com/advisories/GHSA-cmwh-pvxp-8882"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: Trusted Types policy survives `clearConfig()` and can poison later `RETURN_TRUSTED_TYPE` output",
+      "severity": "low",
+      "patchedVersions": ">=3.4.9",
+      "url": "https://github.com/advisories/GHSA-vxr8-fq34-vvx9"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: SAFE_FOR_TEMPLATES bypass - template expressions survive sanitization inside <template> content when using DOM output modes",
+      "severity": "low",
+      "patchedVersions": ">=3.4.8",
+      "url": "https://github.com/advisories/GHSA-gvmj-g25r-r7wr"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: `IN_PLACE` mode trusts attacker-controlled `nodeName` on live non-form nodes, allowing script retention and XSS via attacker-supplied DOM objects",
+      "severity": "low",
+      "patchedVersions": "<0.0.0",
+      "url": "https://github.com/advisories/GHSA-x4vx-rjvf-j5p4"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: Hook mutation of `data.allowedTags` / `data.allowedAttributes` permanently pollutes `DEFAULT_ALLOWED_TAGS` / `DEFAULT_ALLOWED_ATTR`",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.7",
+      "url": "https://github.com/advisories/GHSA-76mc-f452-cxcm"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify's ADD_TAGS function form bypasses FORBID_TAGS due to short-circuit evaluation",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.0",
+      "url": "https://github.com/advisories/GHSA-39q2-94rc-95cp"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify ADD_ATTR predicate skips URI validation",
+      "severity": "moderate",
+      "patchedVersions": ">=3.3.2",
+      "url": "https://github.com/advisories/GHSA-cjmm-f4jc-qw8r"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify USE_PROFILES prototype pollution allows event handlers",
+      "severity": "moderate",
+      "patchedVersions": ">=3.3.2",
+      "url": "https://github.com/advisories/GHSA-cj63-jhhr-wcxv"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify is vulnerable to mutation-XSS via Re-Contextualization ",
+      "severity": "moderate",
+      "patchedVersions": ">=3.3.2",
+      "url": "https://github.com/advisories/GHSA-h8r8-wccr-v5f2"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: IN_PLACE hook removal leaves a detached subtree executable, causing XSS",
+      "severity": "moderate",
+      "patchedVersions": ">=3.4.13",
+      "url": "https://github.com/advisories/GHSA-55q2-fjhq-7xh7"
+    },
+    {
+      "module": "@grpc/grpc-js",
+      "versions": ["1.9.16"],
+      "title": "@grpc/grpc-js: In certain configurations, getAuthContext can return unauthorized certificates as though they were authorized",
+      "severity": "high",
+      "patchedVersions": ">=1.13.6",
+      "url": "https://github.com/advisories/GHSA-m9gg-hp2v-232j"
+    },
+    {
+      "module": "@grpc/grpc-js",
+      "versions": ["1.9.16"],
+      "title": "@grpc/grpc-js: The server transmits some error messages thrown by method handlers to the client in status messages",
+      "severity": "low",
+      "patchedVersions": ">=1.13.6",
+      "url": "https://github.com/advisories/GHSA-f596-whhp-79r4"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: `CUSTOM_ELEMENT_HANDLING` bypasses `afterSanitizeElements` for allowed custom elements.",
+      "severity": "low",
+      "patchedVersions": ">=3.4.12",
+      "url": "https://github.com/advisories/GHSA-c2j3-45gr-mqc4"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: IN_PLACE returns a force-removed rawtext root whose text carries attacker markup \u2014 pure HTML reparse executes",
+      "severity": "low",
+      "patchedVersions": ">=3.4.16",
+      "url": "https://github.com/advisories/GHSA-6688-9rhm-gjv2"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify: SMIL attributeName=href guard is skipped when PARSER_MEDIA_TYPE is application/xhtml+xml",
+      "severity": "low",
+      "patchedVersions": ">=3.4.17",
+      "url": "https://github.com/advisories/GHSA-c6gr-qvv4-5v3f"
+    },
+    {
+      "module": "glob",
+      "versions": ["10.5.0"],
+      "title": "Glob: AbortSignal cancellation bypass allows post-timeout filesystem traversal",
+      "severity": "moderate",
+      "patchedVersions": ">=14.0.2",
+      "url": "https://github.com/advisories/GHSA-3g3m-2fjr-6pw4"
+    },
+    {
+      "module": "minimatch",
+      "versions": ["9.0.9"],
+      "title": "minimatch has potential denial of service via globparts amplification",
+      "severity": "moderate",
+      "patchedVersions": ">=11.0.1",
+      "url": "https://github.com/advisories/GHSA-g3hv-75wg-m249"
+    },
+    {
+      "module": "dompurify",
+      "versions": ["3.2.7"],
+      "title": "DOMPurify IN_PLACE: hook that removes a parent or sibling leaves the detached subtree's event handlers armed (incomplete fix for GHSA-p98j-92pf-mc4p)",
+      "severity": "low",
+      "patchedVersions": ">=3.4.17",
+      "url": "https://github.com/advisories/GHSA-mrv2-3pqr-j5jr"
+    }
+  ]
+}

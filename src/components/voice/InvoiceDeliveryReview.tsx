@@ -12,30 +12,45 @@ export default function InvoiceDeliveryReview({
   const [preview, setPreview] = useState<any>(null),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false)
-  const requestId = useRef<string | null>(null),
+  const requestId = useRef<{ billId: string; id: string } | null>(null),
+    currentBill = useRef(billId),
     alive = useRef(true),
     sending = useRef(false)
+  currentBill.current = billId
   useEffect(() => {
     alive.current = true
-    requestId.current ||= crypto.randomUUID()
-    void shopAPI('/app-api/whatsapp/invoice', { billId, requestId: requestId.current })
+    let current = true
+    const controller = new AbortController()
+    if (requestId.current?.billId !== billId)
+      requestId.current = { billId, id: crypto.randomUUID() }
+    setPreview(null)
+    setError('')
+    void shopAPI(
+      '/app-api/whatsapp/invoice',
+      { billId, requestId: requestId.current!.id },
+      'POST',
+      controller.signal,
+    )
       .then((value) => {
-        if (alive.current) setPreview(value)
+        if (current) setPreview(value)
       })
       .catch((e) => {
-        if (alive.current) setError(e.message)
+        if (current && !controller.signal.aborted) setError(e.message)
       })
     return () => {
       alive.current = false
+      current = false
+      controller.abort()
     }
   }, [billId])
   async function refresh() {
     if (!preview) return
     try {
       const value = await shopAPI(`/app-api/whatsapp/invoice?id=${preview.deliveryId}`)
-      if (alive.current) setPreview((old: any) => ({ ...old, ...value }))
+      if (alive.current && currentBill.current === billId)
+        setPreview((old: any) => (old?.deliveryId === value.id ? { ...old, ...value } : old))
     } catch (e) {
-      if (alive.current) setError((e as Error).message)
+      if (alive.current && currentBill.current === billId) setError((e as Error).message)
     }
   }
   async function send() {
@@ -49,9 +64,10 @@ export default function InvoiceDeliveryReview({
         { deliveryId: preview.deliveryId, confirmation: 'send invoice' },
         'PUT',
       )
-      if (alive.current) setPreview((old: any) => ({ ...old, ...value }))
+      if (alive.current && currentBill.current === billId)
+        setPreview((old: any) => ({ ...old, ...value }))
     } catch (e) {
-      if (alive.current) setError((e as Error).message)
+      if (alive.current && currentBill.current === billId) setError((e as Error).message)
     } finally {
       sending.current = false
       if (alive.current) setBusy(false)
@@ -63,7 +79,7 @@ export default function InvoiceDeliveryReview({
     return () => clearInterval(timer)
   }, [preview?.status, preview?.deliveryId])
   return (
-    <Modal title="Review WhatsApp invoice" close={onClose}>
+    <Modal title="Review WhatsApp invoice" close={busy ? () => {} : onClose} closeDisabled={busy}>
       <div className="space-y-4">
         <ErrorBox error={error} />
         {!preview && !error && <p role="status">Checking saved invoice and recipient consent…</p>}

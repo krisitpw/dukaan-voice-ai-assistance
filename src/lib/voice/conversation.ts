@@ -17,6 +17,7 @@ import {
   conversationView,
   withConversation,
   saveConversation,
+  saveOrdinaryBill,
   shopOf,
   type VoiceUser,
   type Conversation,
@@ -157,7 +158,17 @@ export async function conversationTurn(
           'Another turn finished first. Please repeat your latest request.',
         )
       const engine = localAgora ? 'agora' : 'sarvam'
-      const result = await executeVoiceCommand(engine, user, command, context, store)
+      const previousDraft = context.draft ? structuredClone(context.draft) : undefined
+      const proposed = await executeVoiceCommand(engine, user, command, context, store)
+      const saved = await saveOrdinaryBill(user, store, locked, context, command, previousDraft)
+      const result = saved
+        ? {
+            ...proposed,
+            ...saved,
+            response: saved.message,
+            draft: saved.saved ? null : context.draft,
+          }
+        : proposed
       context.confirmationRequested = result.confirmationRequested === true
       if (result.deliveryBillId)
         context.deliveryReview = { billId: result.deliveryBillId, requestId: body.turnId }
@@ -171,7 +182,7 @@ export async function conversationTurn(
         ...result,
         ...conversationView(context),
         testOnly: locked.mode === 'test',
-        saved: false,
+        saved: saved?.saved === true,
         localFallback: localAgora,
       }
       context.processed = {

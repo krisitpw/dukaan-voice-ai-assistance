@@ -1,6 +1,6 @@
 {
-  "httpChecks": 89,
-  "reportHttpMs": 105.25,
+  "httpChecks": 152,
+  "reportHttpMs": 43.98,
   "realMetaRequests": 0,
   "disposable": true
 }

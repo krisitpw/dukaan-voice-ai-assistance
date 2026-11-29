@@ -174,6 +174,9 @@ export async function startVoiceSession(user: VoiceUser, input: unknown) {
           settings,
           language: body.language,
           ...(localToolFallback ? { localToolFallback: true } : {}),
+          ...(submitted.autoSaveOrdinaryBills === true && body.mode === 'shop'
+            ? { autoSaveOrdinaryBills: true }
+            : {}),
         }),
         channel,
         'u_' + id.replaceAll('-', '').slice(0, 18),

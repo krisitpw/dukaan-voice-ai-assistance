@@ -18,6 +18,8 @@ const env: NodeJS.ProcessEnv = {
   MYSQL_DATABASE: database,
   DUKAAN_TEST_ISOLATION: '1',
   SARVAM_API_KEY: '',
+  RESEND_API_KEY: '',
+  AUTH_EMAIL_FROM: '',
   PROVIDER_CREDENTIALS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
 }
@@ -81,6 +83,15 @@ try {
     '--import',
     'tsx',
     '--test',
+    'tests/platform-http.test.ts',
+  ])
+  await run([
+    'exec',
+    'node',
+    '--conditions=react-server',
+    '--import',
+    'tsx',
+    '--test',
     'tests/voice-http.test.ts',
   ])
   await run([
@@ -91,6 +102,15 @@ try {
     'tsx',
     '--test',
     'tests/agora-no-sarvam.test.ts',
+  ])
+  await run([
+    'exec',
+    'node',
+    '--conditions=react-server',
+    '--import',
+    'tsx',
+    '--test',
+    'tests/workflow-repairs.test.ts',
   ])
 } finally {
   if (server?.pid) {

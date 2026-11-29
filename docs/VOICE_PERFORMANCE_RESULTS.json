@@ -3,10 +3,10 @@
   "fixtureBills": 150,
   "samples": 20,
   "baseline": "audited legacy row-read and per-invoice hydration query pattern",
-  "legacyMedianMs": 18.72,
-  "aggregateMedianMs": 0.82,
-  "legacyP95Ms": 34.57,
-  "aggregateP95Ms": 2.83,
+  "legacyMedianMs": 11.34,
+  "aggregateMedianMs": 0.43,
+  "legacyP95Ms": 12.26,
+  "aggregateP95Ms": 0.52,
   "lookupPlan": [
     {
       "type": "ref",

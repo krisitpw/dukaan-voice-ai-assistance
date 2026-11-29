@@ -32,18 +32,19 @@ export async function shopAPI<T = any>(
       ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       : {}),
   })
-  const result = await response.json()
+  const result = await response.json().catch(() => null)
   if (!response.ok) {
-    const error = new Error(result.error?.message || 'Request failed. Please retry.') as Error & {
+    const error = new Error(result?.error?.message || 'Request failed. Please retry.') as Error & {
       code?: string
       details?: unknown
       status?: number
     }
-    error.code = result.error?.code
-    error.details = result.error?.details
+    error.code = result?.error?.code
+    error.details = result?.error?.details
     error.status = response.status
     throw error
   }
+  if (result === null) throw new Error('Invalid server response. Please retry.')
   return result as T
 }
 export function useList<C extends Resource>(resource: C, query = '', page = 1) {
@@ -104,6 +105,7 @@ export function useAll<C extends Resource>(resource: C) {
   useEffect(() => {
     let current = true
     const controller = new AbortController()
+    setError('')
     void (async () => {
       try {
         const docs: RecordFor<C>[] = []
@@ -119,7 +121,10 @@ export function useAll<C extends Resource>(resource: C) {
           if (!result.hasNextPage) break
           page++
         }
-        if (current) setRecords(docs)
+        if (current) {
+          setRecords(docs)
+          setError('')
+        }
       } catch (error) {
         if (current) setError(error instanceof Error ? error.message : 'Unable to load choices.')
       }
@@ -243,8 +248,10 @@ export function Modal({
 }) {
   const dialog = useRef<HTMLElement>(null),
     onClose = useRef(close),
+    dismissalDisabled = useRef(closeDisabled),
     titleId = useId()
   onClose.current = close
+  dismissalDisabled.current = closeDisabled
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
     const overflow = document.body.style.overflow
@@ -254,7 +261,7 @@ export function Modal({
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopImmediatePropagation()
-        onClose.current()
+        if (!dismissalDisabled.current) onClose.current()
       }
       if (event.key === 'Tab' && dialog.current) {
         const elements = Array.from(

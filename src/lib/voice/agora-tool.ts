@@ -9,6 +9,7 @@ import { executeVoiceCommand } from './assistant'
 import { commandSchema } from './commands'
 import {
   saveConversation,
+  saveOrdinaryBill,
   withConversation,
   shopOf,
   conversationView,
@@ -117,7 +118,24 @@ export async function executeAgoraTool(
         'agora',
         1,
         async () => {
-          const result = await executeVoiceCommand('agora', user, body.arguments, context, tx)
+          const previousDraft = context.draft ? structuredClone(context.draft) : undefined
+          const proposed = await executeVoiceCommand('agora', user, body.arguments, context, tx)
+          const saved = await saveOrdinaryBill(
+            user,
+            tx,
+            session,
+            context,
+            body.arguments,
+            previousDraft,
+          )
+          const result = saved
+            ? {
+                ...proposed,
+                ...saved,
+                response: saved.message,
+                draft: saved.saved ? null : context.draft,
+              }
+            : proposed
           context.confirmationRequested = result.confirmationRequested === true
           if (result.deliveryBillId)
             context.deliveryReview = { billId: result.deliveryBillId, requestId: body.toolCallId }
@@ -127,10 +145,12 @@ export async function executeAgoraTool(
           const reply = {
             ...result,
             ...conversationView(context),
-            saved: false,
+            saved: saved?.saved === true,
             lastConfirmed: context.lastSaved || null,
             confirmationRequired: Boolean(context.draft),
-            notice: 'Only the authenticated app confirmation endpoint can save this draft.',
+            notice: saved?.saved
+              ? 'The authenticated service validated and saved this complete ordinary bill.'
+              : 'Review incomplete or consequential changes before confirming.',
           }
           context.agoraTools = {
             ...Object.fromEntries(Object.entries(context.agoraTools || {}).slice(-19)),

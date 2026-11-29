@@ -568,21 +568,30 @@ export async function runCommand(
       discount: previous?.data.discount || 0,
     }
     if (input.customerName) {
-      if (matches.length > 1)
-        return {
-          response: `एक से अधिक ग्राहक मिले: ${matches
-            .map((item) => `${item.name} (${item.phone})`)
-            .slice(0, 5)
-            .join('। ')}। सही ग्राहक का नाम या मोबाइल बताइए।`,
-          draft: previous,
-        }
-      data.customerName = input.customerName
-      data.customer = customer?.id || null
-      data.customerDetails = null
+      const entered = data.customerDetails as { name?: string } | undefined
+      const sameEntered =
+        entered?.name?.normalize('NFKC').trim().toLowerCase() ===
+        input.customerName.normalize('NFKC').trim().toLowerCase()
+      if (sameEntered) {
+        data.customerName = entered!.name
+        data.customer = null
+      } else {
+        if (matches.length > 1)
+          return {
+            response: `एक से अधिक ग्राहक मिले: ${matches
+              .map((item) => `${item.name} (${item.phone})`)
+              .slice(0, 5)
+              .join('। ')}। सही ग्राहक का नाम या मोबाइल बताइए।`,
+            draft: previous,
+          }
+        data.customerName = input.customerName
+        data.customer = customer?.id || null
+        data.customerDetails = null
+      }
     }
     const missing: string[] = []
     if (!items.length) missing.push('बिल में कौन सा सामान जोड़ना है?')
-    if (input.customerName && !matches.length)
+    if (input.customerName && !matches.length && !data.customerDetails)
       missing.push('ग्राहक नहीं मिला। मौजूदा ग्राहक चुनें या वॉक-इन के लिए ग्राहक का नाम साफ़ करें।')
     if (items.some((item) => !item.quantity || item.unitPrice === null || item.unitPrice === ''))
       missing.push('हर सामान की मात्रा और कीमत बताइए।')

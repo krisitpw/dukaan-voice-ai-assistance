@@ -92,6 +92,7 @@ export type VoiceSettings = z.infer<typeof voiceSettingsSchema>
 export const defaultVoiceSettings = voiceSettingsSchema.parse({})
 export const startSessionSchema = z
   .object({
+    autoSaveOrdinaryBills: z.boolean().optional(),
     requestId: z.uuid(),
     restoreDraftFrom: z.uuid().optional(),
     transport: z.enum(['agora', 'browser']).optional(),

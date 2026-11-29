@@ -1,4 +1,32 @@
 /** Polls started before a save must never restore its old draft. */
+export type BillingWorkflowState =
+  | 'IDLE'
+  | 'LISTENING'
+  | 'PROCESSING'
+  | 'VALIDATING'
+  | 'READY_TO_SAVE'
+  | 'SAVING'
+  | 'COMPLETED'
+  | 'NEEDS_CLARIFICATION'
+  | 'ERROR'
+export function billingWorkflowState(value: {
+  failed: boolean
+  saving: boolean
+  validating: boolean
+  processing: boolean
+  draft: { missing: readonly string[] } | null
+  saved: boolean
+  listening: boolean
+}): BillingWorkflowState {
+  if (value.failed) return 'ERROR'
+  if (value.saving) return 'SAVING'
+  if (value.validating) return 'VALIDATING'
+  if (value.processing) return 'PROCESSING'
+  if (value.draft) return value.draft.missing.length ? 'NEEDS_CLARIFICATION' : 'READY_TO_SAVE'
+  if (value.saved) return 'COMPLETED'
+  return value.listening ? 'LISTENING' : 'IDLE'
+}
+
 export function createConversationGate() {
   let version = -1
   return (update: { turnVersion?: number }) => {

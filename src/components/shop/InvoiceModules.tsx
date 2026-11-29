@@ -92,6 +92,8 @@ export function BillEditor({
     [paymentMethod, setPaymentMethod] = useState(initialPaymentMethod),
     [paymentStatus, setPaymentStatus] = useState(initialPaymentStatus)
   const draftChange = useRef(onDraftChange),
+    submission = useRef<string | null>(null),
+    submitting = useRef(false),
     lastDraft = useRef<string | null>(null)
   draftChange.current = onDraftChange
   useEffect(() => {
@@ -151,6 +153,8 @@ export function BillEditor({
       className={`min-w-0 space-y-4 [&_input]:min-h-11! [&_input]:text-base! [&_select]:min-h-11! [&_select]:text-base! sm:[&_input]:text-sm! sm:[&_select]:text-sm! ${voicePanel ? 'voice-bill-editor' : ''}`}
       onSubmit={async (event) => {
         event.preventDefault()
+        if (submitting.current || disabled) return
+        submitting.current = true
         setBusy(true)
         setError('')
         try {
@@ -185,12 +189,19 @@ export function BillEditor({
             throw new Error('Customer name and mobile number are required.')
           if (onVoiceSubmit) await onVoiceSubmit(values)
           else {
-            const result = await shopAPI('/app-api/data/bills', values)
+            // Retain the key even after edits following an uncertain response.
+            // The server distinguishes a rolled-back attempt from an already saved bill.
+            submission.current ||= crypto.randomUUID()
+            const result = await shopAPI('/app-api/data/bills', {
+              ...values,
+              requestId: submission.current,
+            })
             onSaved?.(result.doc.id)
           }
         } catch (error) {
           setError(error instanceof Error ? error.message : 'Unable to save bill.')
         } finally {
+          submitting.current = false
           setBusy(false)
         }
       }}

@@ -276,19 +276,32 @@ export class MySQLStore {
     for (const doc of docs) {
       if (c === 'bills') doc.items = billLines.get(String(doc.id)) || []
       if (!internal && c === 'users') delete doc.firebaseUid
-      if (depth > 0)
-        for (const [field, target] of Object.entries(relationships[c] || {}) as [
-          string,
-          Collection,
-        ][]) {
-          const id = relationId(doc[field])
-          if (!id) continue
-          // Relationship population starts only from an already-authorized document.
-          const related = await this.rows(`SELECT * FROM \`${tables[target]}\` WHERE id=?`, [id])
-          if (related[0]) doc[field] = (await this.hydrate(target, related, depth - 1, false))[0]
-        }
       delete doc.initialPaid
     }
+    if (depth > 0)
+      for (const [field, target] of Object.entries(relationships[c] || {}) as [
+        string,
+        Collection,
+      ][]) {
+        const ids = [...new Set(docs.map((doc) => relationId(doc[field])).filter(Boolean))]
+        const related = new Map<string, Data>()
+        // Population starts only from authorized rows. Bound each IN query and
+        // keep reads on this store's transaction connection.
+        for (let offset = 0; offset < ids.length; offset += 500) {
+          const batch = ids.slice(offset, offset + 500)
+          const rows = await this.rows(
+            `SELECT * FROM \`${tables[target]}\` WHERE id IN (${batch.map(() => '?').join(',')})`,
+            batch,
+          )
+          for (const doc of await this.hydrate(target, rows, depth - 1, false))
+            related.set(String(doc.id), doc as unknown as Data)
+        }
+        for (const doc of docs) {
+          const value = related.get(relationId(doc[field]) || '')
+          // Independent objects preserve the previous per-row population contract.
+          if (value) doc[field] = structuredClone(value)
+        }
+      }
     return docs as unknown as Doc<C>[]
   }
   async find<C extends Collection>(o: Options<C>) {
@@ -635,12 +648,16 @@ export class MySQLStore {
       const userShop = ownShop(o.user)
       if (userShop && tenantCollections.has(o.collection)) await store.lockShop(userShop)
       const c = o.collection,
-        before = await store.findByID({ ...o, depth: 0 }),
-        input = { ...o.data },
-        shop = ownShop(o.user) || relationId((before as unknown as Data).shop)
+        input = { ...o.data }
+      let before = await store.findByID({ ...o, depth: 0 })
+      const shop = ownShop(o.user) || relationId((before as unknown as Data).shop)
       if (tenantCollections.has(c)) {
         await store.lockShop(shop!)
-        if (o.overrideAccess !== true) await store.enforceLimit(c, shop!, false)
+        // An internal caller may have read before acquiring the shop lock.
+        if (c === 'bills') before = await store.findByID({ ...o, depth: 0 })
+        const cancellation =
+          c === 'bills' && input.paymentStatus === 'cancelled' && Object.keys(input).length === 1
+        if (o.overrideAccess !== true && !cancellation) await store.enforceLimit(c, shop!, false)
       }
       if (o.overrideAccess !== true) {
         const owned: Partial<Record<Collection, string[]>> = {
@@ -681,6 +698,12 @@ export class MySQLStore {
             'Cancel the bill and create a replacement to change its items or totals.',
           )
         if (
+          input.paymentStatus === 'cancelled' &&
+          (before as unknown as Data).paymentStatus === 'cancelled' &&
+          Object.keys(input).length === 1
+        )
+          return before
+        if (
           input.paymentStatus &&
           input.paymentStatus !== (before as unknown as Data).paymentStatus
         ) {
@@ -704,13 +727,18 @@ export class MySQLStore {
               'PAYMENT_WORKFLOW',
               'Only unpaid invoices without payment entries can be cancelled. Resolve payments through the ledger first.',
             )
-          const items = (before as unknown as { items: Data[] }).items
-          for (const item of items)
-            if (item.product)
+          // Reverse only stock actually removed by this bill. Imported invoices
+          // can have lines without sale movements, and prior returns reduce the net.
+          const movements = await store.rows(
+            "SELECT product,-SUM(CASE WHEN type='sale' AND quantity<0 THEN quantity WHEN type='return' AND quantity>0 THEN quantity ELSE 0 END) AS remaining FROM dukaan_inventory_movements WHERE shop=? AND bill=? GROUP BY product",
+            [shop, String(o.id)],
+          )
+          for (const movement of movements)
+            if (movement.product && Number(movement.remaining) > 0)
               await store.moveStock(
                 shop!,
-                relationId(item.product)!,
-                Number(item.quantity),
+                relationId(movement.product)!,
+                Number(movement.remaining),
                 'Bill cancelled',
                 'return',
                 String(o.id),

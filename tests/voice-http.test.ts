@@ -674,7 +674,10 @@ test('authenticated HTTP command persistence, isolation, recovery and reviewed i
       { billId: bill.id, requestId: randomUUID() },
       first.cookie,
     )
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (input) => {
+      // A media upload timeout cannot have delivered a message. Exercise the
+      // genuinely uncertain phase only after a successful mocked upload.
+      if (String(input).endsWith('/media')) return Response.json({ id: 'mock-media' })
       throw new DOMException('Synthetic timeout', 'TimeoutError')
     }
     try {

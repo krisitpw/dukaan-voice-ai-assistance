@@ -20,10 +20,12 @@ import { normalizeMurfSettings, type MurfSettingsInput } from '@/lib/murf-contra
 
 export async function POST(request: Request) {
   let integrationId: string | undefined,
+    actorId: string | undefined,
     attempted = false
   try {
     assertSameOrigin(request)
     const user = await requireSuperadmin()
+    actorId = String(user.id)
     enforceRateLimit(`platform-test:${user.id}`, 10)
     let audio: Blob | undefined, rawId: unknown
     if (request.headers.get('content-type')?.startsWith('multipart/form-data')) {
@@ -158,27 +160,45 @@ export async function POST(request: Request) {
             ? 'API key verified. Attach an audio sample to test speech recognition.'
             : provider === 'murf'
               ? 'Murf generated the Hindi voice test successfully.'
-            : successMessage,
+              : successMessage,
       },
       { headers: { 'Cache-Control': 'no-store' } },
     )
   } catch (error) {
-    if (integrationId && attempted)
+    if (integrationId && attempted) {
+      const failedIntegrationId = integrationId
       await (
         await getStore()
-      ).update({
-        collection: 'platform-integrations',
-        id: integrationId,
-        data: {
-          lastStatus: 'error',
-          lastTestedAt: new Date().toISOString(),
-          lastError:
-            error instanceof ApiError
-              ? error.message
-              : 'Connection failed. Check provider configuration.',
-        },
-        overrideAccess: true,
+      ).transaction(async (tx) => {
+        await tx.update({
+          collection: 'platform-integrations',
+          id: failedIntegrationId,
+          data: {
+            lastStatus: 'error',
+            lastTestedAt: new Date().toISOString(),
+            lastError:
+              error instanceof ApiError
+                ? error.message
+                : 'Connection failed. Check provider configuration.',
+          },
+          overrideAccess: true,
+        })
+        if (actorId)
+          await tx.create({
+            collection: 'platform-audit-logs',
+            overrideAccess: true,
+            data: {
+              actor: actorId,
+              action: 'integration.test.failed',
+              metadata: {
+                id: failedIntegrationId,
+                outcome: 'failed',
+                errorCode: error instanceof ApiError ? error.code : 'TEST_FAILED',
+              },
+            },
+          })
       })
+    }
     return errorResponse(error)
   }
 }

@@ -5,29 +5,29 @@
   "secretSetProvisioningMocked": 2,
   "sessionStopCalls": 2,
   "toolRequests": 34,
-  "toolHttpMedianMs": 18.79,
+  "toolHttpMedianMs": 14.42,
   "providerLatencyMeasured": false,
   "benchmark": {
     "scope": "Local disposable MariaDB + dev HTTP; provider network mocked. Mixed command actions; no production latency claim.",
     "toolCallback": {
       "samples": 34,
-      "p50Ms": 18.67,
-      "p95Ms": 41.44
+      "p50Ms": 14.23,
+      "p95Ms": 20.94
     },
     "databasePerCallback": {
       "samples": 34,
-      "p50Ms": 7.4,
-      "p95Ms": 34.3
+      "p50Ms": 7.5,
+      "p95Ms": 27.1
     },
     "confirmation": {
       "samples": 12,
-      "p50Ms": 19.29,
-      "p95Ms": 33.47
+      "p50Ms": 15.08,
+      "p95Ms": 23.71
     },
     "stateRefresh": {
       "samples": 20,
-      "p50Ms": 10.35,
-      "p95Ms": 12.73
+      "p50Ms": 7.86,
+      "p95Ms": 9.28
     },
     "sessionStartup": {
       "measured": false,

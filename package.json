@@ -4,6 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "test": "pnpm test:unit && pnpm test:disposable",
+    "test:unit": "node --import tsx scripts/test-unit.ts",
     "test:subscription": "node --conditions=react-server --import tsx --test tests/subscription-repair.test.ts",
     "test:subscription-ui": "node --import tsx --test tests/subscription-ui.test.tsx",
     "test:customers": "node --import tsx --test tests/customers-ui.test.tsx",
