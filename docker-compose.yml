@@ -1,0 +1,77 @@
+name: dukaan-ai
+
+x-app-image: &app-image
+  image: dukaan-ai:local
+  build:
+    context: .
+    args:
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:3000}
+
+services:
+  init:
+    <<: *app-image
+    user: '0:0'
+    entrypoint: ['node', 'docker/init-runtime.mjs']
+    command: []
+    restart: 'no'
+    volumes:
+      - app_runtime:/app/runtime
+      - db_credentials:/run/dukaan-db
+
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      MARIADB_DATABASE: dukaan_voice_ai_db
+      MARIADB_USER: dukaan
+      MARIADB_PASSWORD_FILE: /run/dukaan-db/mysql-password
+      MARIADB_ROOT_PASSWORD_FILE: /run/dukaan-db/root-password
+    volumes:
+      - db_data:/var/lib/mysql
+      - db_credentials:/run/dukaan-db:ro
+    healthcheck:
+      test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  app:
+    <<: *app-image
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - '${PORT:-3000}:3000'
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      NEXT_PUBLIC_SITE_URL: ${APP_PUBLIC_URL:-http://localhost:3000}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:3000}
+      MYSQL_HOST: db
+      MYSQL_PORT: '3306'
+      MYSQL_DATABASE: dukaan_voice_ai_db
+      MYSQL_USER: dukaan
+      MYSQL_USE_SOCKET: 'false'
+    volumes:
+      - app_runtime:/app/runtime
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+
+volumes:
+  db_data:
+  db_credentials:
+  app_runtime:

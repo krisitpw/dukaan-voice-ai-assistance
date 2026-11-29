@@ -83,6 +83,70 @@ The shop dialogs share rounded surfaces, green accents and consistent fields. Th
 
 ## Quick start
 
+### Docker: start with one command
+
+With Docker Engine/Desktop and Docker Compose running, use:
+
+```sh
+docker compose up --build -d
+```
+
+Open **[http://localhost:3000](http://localhost:3000)** for the Dukaan AI app, or
+**[http://localhost:3000/superadmin/login](http://localhost:3000/superadmin/login)**
+for platform login. Compose maps **host port 3000 to app port 3000** and runs the
+production Next.js server, not a default web-server page. Register a shop account
+to use a new installation; no administrator password is included.
+
+The stack generates private database/auth/encryption credentials on first start,
+waits for MariaDB readiness, then runs the existing checksum-checked migrations
+and idempotent trial/settings seed. It creates a **separate Docker database**;
+it does not connect to or import the host's XAMPP database or `.env.local`.
+MariaDB uses internal port 3306 and is not published on the host.
+
+If port 3000 is already occupied, choose a matching port and public origin:
+
+```sh
+PORT=3001 APP_PUBLIC_URL=http://localhost:3001 docker compose up --build -d
+```
+
+Reuse these overrides on subsequent `up`/build commands, or save the public
+`PORT` and `APP_PUBLIC_URL` settings in an ignored `.env` file for Compose.
+
+For a public HTTPS host, set `APP_PUBLIC_URL` to that origin when building and
+starting; public Next.js settings are compiled into the build. Rebuild after
+changing the origin. Configure third-party providers privately through Superadmin.
+To create the first administrator, use the private standard-input helper below
+with `docker compose exec -T app pnpm --silent db:superadmin` in place of its
+local `pnpm --silent db:superadmin` command.
+
+```sh
+docker compose ps
+docker compose logs --tail=100 app
+docker compose stop
+# Start again, preserving database records and credentials:
+docker compose up -d
+```
+
+Keep all three named volumes (`db_data`, `db_credentials`, `app_runtime`) together
+when backing up/restoring the stack. Ordinary stop/down preserves volumes; do not
+use `docker compose down -v` on an installation whose data you need. Missing or
+mismatched credential volumes cause startup to fail rather than silently rotate
+keys. Local secrets, PDFs, uploads, dependency folders and development/test build
+caches are excluded from the Docker build context.
+
+The native setup below remains available without Docker. Compose readiness follows
+the [Docker startup-order guidance](https://docs.docker.com/compose/how-tos/startup-order/)
+and the official [MariaDB healthcheck](https://mariadb.com/docs/server/server-management/automated-mariadb-deployment-and-administration/docker-and-mariadb/using-healthcheck-sh).
+
+**Docker verification — 29 November 2026:** clean image build passed using the
+pinned toolchain; fresh migrations/seed completed and both app/database became
+healthy. An isolated test stack used host port 3001 to preserve the existing
+port-3000 development server. All four public pages returned Dukaan markup, 17
+static assets loaded, and three signed-out protected APIs returned 401. A synthetic
+account registered and logged in; its account/session and the generated credentials
+survived a container restart. The 170 unit/UI tests and typecheck also passed.
+These checks did not contact external providers or modify XAMPP business records.
+
 ### 1. Prerequisites
 
 | Requirement         | Project configuration                                            |
